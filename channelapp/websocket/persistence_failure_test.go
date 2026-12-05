@@ -25,7 +25,7 @@ func TestStartupDoesNotExecuteRecoveryMetadataWithDamagedHistory(t *testing.T) {
 		{ID: "next", SessionID: "damaged", ParentID: "next", Message: "must not execute either", State: "queued", CreatedAt: now, UpdatedAt: now},
 	}
 	for _, run := range runs {
-		if err := seed.UpsertRun(run); err != nil {
+		if _, _, err := seed.CreateRun(run); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -106,7 +106,7 @@ func TestQueuedEventPersistenceFailureSkipsRunAndContinuesQueue(t *testing.T) {
 	client := &Client{SessionID: "queued", Send: make(chan *Message, 16)}
 	now := time.Now().UTC()
 	for _, id := range []string{"failed", "healthy"} {
-		if err := h.store.UpsertRun(persistedRun{ID: id, SessionID: client.SessionID, State: "queued", CreatedAt: now, UpdatedAt: now}); err != nil {
+		if _, _, err := h.store.CreateRun(persistedRun{ID: id, SessionID: client.SessionID, State: "queued", CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatal(err)
 		}
 	}
