@@ -114,10 +114,10 @@ func TestRunStoreReconnectReplaySkipsCompletedRunsWithoutCursor(t *testing.T) {
 	now := time.Now().UTC()
 	completed := persistedRun{ID: "completed-run", SessionID: "reconnect-session", State: "completed", CreatedAt: now, UpdatedAt: now}
 	active := persistedRun{ID: "active-run", SessionID: "reconnect-session", State: "running", CreatedAt: now, UpdatedAt: now}
-	if err := store.UpsertRun(completed); err != nil {
+	if _, _, err := store.CreateRun(completed); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpsertRun(active); err != nil {
+	if _, _, err := store.CreateRun(active); err != nil {
 		t.Fatal(err)
 	}
 	completedEvent, _ := NewMessage(TypeStreamEnd, completed.SessionID, StreamEndData{FullResponse: "old answer"})
@@ -161,7 +161,7 @@ func TestHandlerStartRestoresPersistedRunOnlyOnce(t *testing.T) {
 	h := NewAgentHandler(runtime)
 	h.store = newRunStore(t.TempDir())
 	now := time.Now().UTC()
-	if err := h.store.UpsertRun(persistedRun{
+	if _, _, err := h.store.CreateRun(persistedRun{
 		ID:        "restore-once",
 		SessionID: "restore-session",
 		ParentID:  "restore-once",

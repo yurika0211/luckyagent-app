@@ -20,7 +20,7 @@ func TestSessionActivityListsOnlyUnfinishedRuns(t *testing.T) {
 		{ID: "running-run", SessionID: "chat", State: "running", CreatedAt: now, UpdatedAt: now},
 		{ID: "done-run", SessionID: "chat", State: "completed", CreatedAt: now, UpdatedAt: now},
 	} {
-		if err := h.store.UpsertRun(run); err != nil {
+		if _, _, err := h.store.CreateRun(run); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -53,7 +53,7 @@ func TestReconnectReplayDoesNotCreateRunningActivity(t *testing.T) {
 	h.store = newRunStore(t.TempDir())
 	now := time.Now().UTC()
 	run := persistedRun{ID: "done-run", SessionID: "replay", ParentID: "done-run", State: "completed", CreatedAt: now, UpdatedAt: now}
-	if err := h.store.UpsertRun(run); err != nil {
+	if _, _, err := h.store.CreateRun(run); err != nil {
 		t.Fatal(err)
 	}
 	cursor, _ := NewMessage(TypeStatus, run.SessionID, StatusData{State: "queued", Message: "message queued"})

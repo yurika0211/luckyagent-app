@@ -41,7 +41,7 @@ func TestManualStopStaysHeldAcrossRestart(t *testing.T) {
 	h := NewAgentHandler(runtime)
 	h.store = newRunStore(t.TempDir())
 	now := time.Now().UTC()
-	if err := h.store.UpsertRun(persistedRun{
+	if _, _, err := h.store.CreateRun(persistedRun{
 		ID: "stopped-run", SessionID: "sess", ParentID: "stopped-run",
 		Message: "\x00held continue this", Stream: true, State: "running", CreatedAt: now, UpdatedAt: now,
 	}); err != nil {
@@ -92,7 +92,7 @@ func TestContinueStopsOnWorktreeConflict(t *testing.T) {
 	h := NewAgentHandler(runtime)
 	h.store = newRunStore(t.TempDir())
 	now := time.Now().UTC()
-	if err := h.store.UpsertRun(persistedRun{
+	if _, _, err := h.store.CreateRun(persistedRun{
 		ID: "child-task", SessionID: "sess", ParentID: "child-task",
 		Message: "\x00held continue", Stream: true, State: "running", CreatedAt: now, UpdatedAt: now,
 	}); err != nil {
@@ -137,7 +137,7 @@ func TestSecondContinueDoesNotStartAnotherRun(t *testing.T) {
 	h := NewAgentHandler(runtime)
 	h.store = newRunStore(t.TempDir())
 	now := time.Now().UTC()
-	if err := h.store.UpsertRun(persistedRun{
+	if _, _, err := h.store.CreateRun(persistedRun{
 		ID: "held-run", SessionID: "sess", ParentID: "held-run",
 		Message: "\x00held continue once", Stream: true, State: "running", CreatedAt: now, UpdatedAt: now,
 	}); err != nil {
