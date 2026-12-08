@@ -50,6 +50,7 @@ jq -s '
     variant,
     scenario,
     records,
+    asserted_records,
     avg_duration_ms: (.avg_duration_ns / 1000000),
     p95_ms: (.p95_duration_ns / 1000000),
     avg_recall_at_k,
@@ -111,21 +112,24 @@ Each `round` record contains:
 
 - latency: `duration_ns`, `duration_ms`
 - retrieval results: `result_ids`, `result_count`
-- quality: `recall_at_k`, `precision_at_k`, `mrr`, `ndcg_at_k`, `noise_at_k`
+- quality: `recall_at_k`, `precision_at_k`, `mrr`, `ndcg_at_k`, `noise_at_k`, `no_expectation` (set when a query carries no expected IDs so recall/MRR/nDCG are left at `0` instead of faking `1.0`)
 - temporal safety: `forbid_hit_count`, `stale_hit_rate`
-- route signals for route scenario: `risk_flags`, `required_tools`
+- route signals for route scenario: `risk_flags`, `required_tools`, `risk_recall`, `tool_recall`
 - run status: `clean`, `quality_pass`
 
-Each `summary` record aggregates one scenario. `gate_failures` lists every
-assertion that broke, naming both the measured value and the threshold, so a
-red run explains itself. A clean synthetic run means:
+Each `summary` record aggregates one scenario. `asserted_records` records how
+many entries actually carried ground truth (used as the denominator for quality
+averages so want-less queries do not distort scores). `gate_failures` lists
+every assertion that broke, naming both the measured value and the threshold, so
+a red run explains itself. A clean synthetic run means:
 
 ```text
 errors == 0
-forbid_hits == 0
+forbid_hits <= --max-stale-hits (default 0)
 avg recall >= --min-recall
-avg noise <= --max-noise
-tidal only: tidal_on mrr >= --min-recall and stale_rate_delta <= 0
+avg noise <= --max-noise (over records with expected IDs)
+route: risk_recall >= --min-recall and tool_recall >= --min-recall
+tidal only: tidal_on mrr >= --min-recall, tidal mrr_lift >= 0, and stale_rate_delta <= 0
 ```
 
 **Control arms are measured, not graded.** `graph_off` and `tidal_off` are the
