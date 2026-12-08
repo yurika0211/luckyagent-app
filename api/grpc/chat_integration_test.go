@@ -1,6 +1,7 @@
 package luckyagent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,9 +31,41 @@ import (
 )
 
 // All chat tests use an explicit local provider and a temporary runtime home.
+const grpcIntentClassifyPrefix = "Classify the user's request into exactly one profile."
+
+func grpcIntentClassifyRequest(req grpcCompletionRequest) bool {
+	return len(req.Messages) > 0 && req.Messages[0].Role == "system" && strings.HasPrefix(req.Messages[0].Content, grpcIntentClassifyPrefix)
+}
+
+func writeGRPCIntentClassifyResponse(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"{\"profile\":\"tool_task\"}"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+}
+
 func grpcProviderFixture(t *testing.T, handler http.HandlerFunc) (*Server, *config.Manager) {
 	t.Helper()
-	upstream := httptest.NewServer(handler)
+	return grpcProviderFixtureCounting(t, handler, nil)
+}
+
+func grpcProviderFixtureCounting(t *testing.T, handler http.HandlerFunc, classifyCalls *atomic.Int32) (*Server, *config.Manager) {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var req grpcCompletionRequest
+		if json.Unmarshal(body, &req) == nil && grpcIntentClassifyRequest(req) {
+			if classifyCalls != nil {
+				classifyCalls.Add(1)
+			}
+			writeGRPCIntentClassifyResponse(w)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		handler(w, r)
+	}))
 	t.Cleanup(upstream.Close)
 	mgr, err := config.NewManagerWithDir(t.TempDir())
 	if err != nil {
@@ -94,8 +127,8 @@ func grpcUserTurnFixture(t *testing.T, respond func(http.ResponseWriter, *http.R
 		if len(req.Messages) > 0 && req.Messages[0].Role == "system" {
 			var answer string
 			switch prompt := req.Messages[0].Content; {
-			case strings.HasPrefix(prompt, "Classify the user's request into exactly one profile"):
-				answer = `{"profile":"chat"}`
+			case strings.HasPrefix(prompt, grpcIntentClassifyPrefix):
+				answer = `{"profile":"tool_task"}`
 			case strings.HasPrefix(prompt, "Write exactly one concise sentence to help the user recall"):
 				answer = "You asked a question."
 			}
@@ -202,7 +235,8 @@ func TestGRPCChatRequestPolicy(t *testing.T) {
 
 func TestGRPCChatIterationOverrideAndToolStatistics(t *testing.T) {
 	var calls atomic.Int32
-	s, _ := grpcProviderFixture(t, func(w http.ResponseWriter, r *http.Request) {
+	var classifyCalls atomic.Int32
+	s, _ := grpcProviderFixtureCounting(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		var req struct {
 			Messages []struct {
@@ -221,7 +255,7 @@ func TestGRPCChatIterationOverrideAndToolStatistics(t *testing.T) {
 			}
 		}
 		fmt.Fprint(w, `{"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"fixture-call","type":"function","function":{"name":"fixture_ping","arguments":"{}"}}]}}],"usage":{"prompt_tokens":7,"completion_tokens":6,"total_tokens":13}}`)
-	})
+	}, &classifyCalls)
 	s.agent.Tools().Register(&tool.Tool{
 		Name: "fixture_ping", Enabled: true, Permission: tool.PermAuto,
 		Handler: func(map[string]any) (string, error) { return "pong", nil },
@@ -229,8 +263,8 @@ func TestGRPCChatIterationOverrideAndToolStatistics(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, err := s.Chat(ctx, &ChatRequest{Message: "Use fixture_ping and report the result", MaxIterations: 1, AutoApprove: true})
-	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "max iterations (1)") || calls.Load() != 1 {
-		t.Fatalf("iteration cap did not stop first turn: calls=%d, error=%v", calls.Load(), err)
+	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "max iterations (1)") || calls.Load() != 1 || classifyCalls.Load() != 1 {
+		t.Fatalf("iteration cap did not stop first turn: calls=%d classify=%d, error=%v", calls.Load(), classifyCalls.Load(), err)
 	}
 	response, err := s.Chat(ctx, &ChatRequest{Message: "Use fixture_ping and report the result", MaxIterations: 2, AutoApprove: true})
 	if err != nil {

@@ -81,7 +81,7 @@ func TestChatRetryDoesNotExecuteAgainAndConflictsAreRejected(t *testing.T) {
 func TestReconnectDeliversMoreThanClientBuffer(t *testing.T) {
 	h := NewAgentHandler(nil)
 	now := time.Now().UTC()
-	if err := h.store.UpsertRun(persistedRun{ID: "run", SessionID: "replay", State: "completed", CreatedAt: now, UpdatedAt: now}); err != nil {
+	if _, _, err := h.store.CreateRun(persistedRun{ID: "run", SessionID: "replay", State: "completed", CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
 	cursor, _ := NewMessage(TypeStatus, "replay", StatusData{State: "thinking"})
@@ -164,7 +164,7 @@ func TestRetryReplayDoesNotRegressCompletedRunToRunning(t *testing.T) {
 	stale := persistedRun{ID: "run", SessionID: "session", State: "running", CreatedAt: now, UpdatedAt: now}
 	current := stale
 	current.State = "completed"
-	if err := h.store.UpsertRun(current); err != nil {
+	if _, _, err := h.store.CreateRun(current); err != nil {
 		t.Fatal(err)
 	}
 	end, _ := NewMessage(TypeStreamEnd, current.SessionID, StreamEndData{FullResponse: "done"})

@@ -2,6 +2,11 @@ package websocket
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,7 +33,10 @@ func TestStartExpiresStaleRunningRun(t *testing.T) {
 	})
 	h.store = newRunStore(t.TempDir())
 	old := time.Now().UTC().Add(-staleRunTTL - time.Minute)
-	if err := h.store.UpsertRun(persistedRun{
+	// CreateRun and UpdateRun both stamp UpdatedAt with the current time, and
+	// CreateRun also caches the record. Write the checkpoint before this store
+	// loads the session so the stale timestamp is what Start reads.
+	if err := writeRunSnapshot(h.store, persistedRun{
 		ID:        "stale-run",
 		SessionID: "stale-session",
 		ParentID:  "stale-run",
@@ -65,7 +73,7 @@ func TestStartExpiresStaleQueuedRun(t *testing.T) {
 	h := NewAgentHandler(&stubAgentRuntime{sessions: mgr, tools: tool.NewRegistry()})
 	h.store = newRunStore(t.TempDir())
 	created := time.Now().UTC().Add(-2 * time.Hour)
-	if err := h.store.UpsertRun(persistedRun{
+	if err := writeRunSnapshot(h.store, persistedRun{
 		ID:        "stale-queued",
 		SessionID: "queued-session",
 		Message:   "old queue",
@@ -100,7 +108,7 @@ func TestStartRestoresFreshRunningRun(t *testing.T) {
 	h := NewAgentHandler(runtime)
 	h.store = newRunStore(t.TempDir())
 	now := time.Now().UTC()
-	if err := h.store.UpsertRun(persistedRun{
+	if _, _, err := h.store.CreateRun(persistedRun{
 		ID:        "fresh-run",
 		SessionID: "fresh-session",
 		ParentID:  "fresh-run",
@@ -127,4 +135,34 @@ func TestStartRestoresFreshRunningRun(t *testing.T) {
 	if !h.WaitSession("fresh-session", 2*time.Second) {
 		t.Fatal("fresh running run did not finish")
 	}
+}
+
+// writeRunSnapshot persists one run with the timestamps in the record. The
+// store must not have loaded that session yet: a prior CreateRun keeps the
+// memory copy authoritative and Restoreable will not reread this file.
+func writeRunSnapshot(store *runStore, run persistedRun) error {
+	locator := newRunStore(store.root)
+	if _, _, err := locator.CreateRun(persistedRun{ID: run.ID, SessionID: run.SessionID, State: "queued"}); err != nil {
+		return err
+	}
+	matches, err := filepath.Glob(filepath.Join(store.root, "*.json"))
+	if err != nil {
+		return err
+	}
+	if len(matches) != 1 {
+		return fmt.Errorf("run snapshot paths = %v", matches)
+	}
+	raw, err := json.Marshal(struct {
+		Version   int            `json:"version"`
+		SessionID string         `json:"session_id"`
+		Runs      []persistedRun `json:"runs"`
+	}{Version: 1, SessionID: run.SessionID, Runs: []persistedRun{run}})
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(matches[0], raw, 0o600); err != nil {
+		return err
+	}
+	journal := strings.TrimSuffix(matches[0], ".json") + ".jsonl"
+	return os.Remove(journal)
 }
