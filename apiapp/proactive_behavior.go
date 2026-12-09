@@ -426,17 +426,16 @@ func reconcileProactiveTasksAndRecommendations(
 		}
 
 		if _, err := store.StageRecommendation(ctx, behavior.Recommendation{
-			RecommendationID:   "rec-" + task.ID,
-			ScopeID:            scopeID,
-			TaskID:             task.ID,
-			SessionID:          strings.TrimSpace(task.SessionID),
-			ResultRef:          "task:" + task.ID,
-			SafeTitle:          safeTitle,
-			SafeSummary:        safeSummary,
-			EvaluatedIntentSeq: binding.SnapshotSeq,
-			GrantSource:        grantSource,
-			GrantDeviceID:      grantDeviceID,
-			GrantGeneration:    grantGen,
+			RecommendationID: "rec-" + task.ID,
+			ScopeID:          scopeID,
+			TaskID:           task.ID,
+			SessionID:        strings.TrimSpace(task.SessionID),
+			ResultRef:        "task:" + task.ID,
+			SafeTitle:        safeTitle,
+			SafeSummary:      safeSummary,
+			GrantSource:      grantSource,
+			GrantDeviceID:    grantDeviceID,
+			GrantGeneration:  grantGen,
 		}, now); err != nil {
 			continue
 		}
