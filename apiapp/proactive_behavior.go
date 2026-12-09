@@ -532,7 +532,7 @@ func (s *Server) productionRecommendationWorthGate() behavior.WorthSendingFunc {
 		resp, callErr := s.agent.Provider().Chat(evalCtx, []provider.Message{
 			{
 				Role:    "system",
-				Content: "Decide if this proactive recommendation summary is genuinely actionable and worth interrupting the user. Reply strictly YES or NO.",
+				Content: "Decide if this proactive recommendation answers a real user need or provides genuinely useful, actionable findings worth delivering. Reply strictly YES or NO.",
 			},
 			{
 				Role:    "user",
