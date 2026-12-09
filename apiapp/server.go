@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	jsoniter "github.com/json-iterator/go"
@@ -110,8 +111,9 @@ type Server struct {
 	behaviorController *behavior.Controller
 	behaviorIngress    *behavior.Ingress
 	behaviorScopeID    string
-	behaviorStop       context.CancelFunc
-	sessionOwnership   *agent.SessionOwnershipRegistry
+	behaviorStop         context.CancelFunc
+	behaviorLastChatUnix atomic.Int64
+	sessionOwnership     *agent.SessionOwnershipRegistry
 }
 
 // ServerStats 服务器统计
@@ -733,6 +735,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	// v0.17.0: 记录 metrics
 	s.metrics.RecordChatRequest()
+	s.recordBehaviorUserActivity()
 
 	var req ChatRequest
 	if err := transport.DecodeJSON(w, r, &req, transport.DefaultJSONBodyLimit); err != nil {
@@ -937,6 +940,7 @@ func (s *Server) handleChatSync(w http.ResponseWriter, r *http.Request) {
 
 	// v0.17.0: 记录 metrics
 	s.metrics.RecordChatRequest()
+	s.recordBehaviorUserActivity()
 
 	var req ChatRequest
 	if err := transport.DecodeJSON(w, r, &req, transport.DefaultJSONBodyLimit); err != nil {

@@ -225,17 +225,27 @@ func TestReconcileProactiveTasksAndRecommendations(t *testing.T) {
 	}
 
 	q := autonomy.NewTaskQueue(16)
-	// First pass: proposal is submitted and bound as running.
-	reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", now)
+	opts := proactiveReconcileOptions{
+		ActivityState: "idle",
+		TaskValidity:  time.Hour,
+		MaxTokens:     1000,
+		MaxActiveTime: 5 * time.Minute,
+	}
+	// First pass: proposal is submitted with budget/validity and bound with grant lineage.
+	reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", now, opts)
 
 	tasks := q.ListAll()
 	if len(tasks) != 1 {
 		t.Fatalf("expected 1 queued task, got %d", len(tasks))
 	}
 	task := tasks[0]
+	if task.MaxTokens != 1000 || task.ValidUntil.IsZero() {
+		t.Fatalf("expected budget/validity propagated, got max_tokens=%d valid_until=%v", task.MaxTokens, task.ValidUntil)
+	}
 	binding, err := store.GetProactiveTaskBinding(ctx, task.ID)
-	if err != nil || binding.ProposalID != prop.ProposalID || binding.State != behavior.TaskBindingRunning {
-		t.Fatalf("unexpected initial binding: %+v err=%v", binding, err)
+	if err != nil || binding.ProposalID != prop.ProposalID || binding.State != behavior.TaskBindingRunning ||
+		binding.GrantSource != "own_focus" || binding.GrantDeviceID != "desk-1" || binding.GrantGeneration != 1 {
+		t.Fatalf("unexpected initial binding lineage: %+v err=%v", binding, err)
 	}
 
 	// Simulate task completion with a marker that must be sanitized.
@@ -244,7 +254,7 @@ func TestReconcileProactiveTasksAndRecommendations(t *testing.T) {
 	}
 
 	// Second pass: stages recommendation and evaluates gates -> eligible.
-	reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", now.Add(5*time.Second))
+	reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", now.Add(5*time.Second), opts)
 
 	recs, err := store.ListRecommendations(ctx, "default", behavior.RecStateEligible)
 	if err != nil {
@@ -253,7 +263,87 @@ func TestReconcileProactiveTasksAndRecommendations(t *testing.T) {
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 eligible recommendation, got %d", len(recs))
 	}
-	if recs[0].TaskID != task.ID || recs[0].SafeSummary != "完成了主动研究分析并生成了结论" {
+	if recs[0].TaskID != task.ID || recs[0].SafeSummary != "完成了主动研究分析并生成了结论" || recs[0].GrantSource != "own_focus" {
 		t.Fatalf("unexpected staged recommendation: %+v", recs[0])
+	}
+}
+
+func TestReconcileProactiveBusyGateWorthGateAndRevocationSuspend(t *testing.T) {
+	now := time.Now().UTC()
+	store, err := behavior.Open(t.TempDir() + "/behavior.db")
+	if err != nil {
+		t.Fatalf("behavior.Open: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	if err := store.SetDeviceGrant(ctx, "default", "own_focus", "desk-1", 1, true, false, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("SetDeviceGrant: %v", err)
+	}
+	if _, err := store.InsertEvent(ctx, behavior.BehaviorEvent{
+		EventID: "ev-gate-1", DeviceID: "desk-1", Source: "own_focus", ScopeID: "default",
+		GrantGeneration: 1, Summary: "focused", ObservedAt: now, ReceivedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("InsertEvent: %v", err)
+	}
+	batch, err := store.Seal(ctx, "default", 1, now)
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	if err := store.SetUpload(ctx, "default", true, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("SetUpload: %v", err)
+	}
+	if published, err := store.Publish(ctx, behavior.Grant{
+		Generation: 1, UploadEnabled: true,
+		Current: func(string) (uint64, bool, error) { return 1, true, nil },
+	}, testBehaviorModel{now: now}, batch, now); err != nil || !published {
+		t.Fatalf("Publish: published=%v err=%v", published, err)
+	}
+
+	// Worth gate rejects error summaries.
+	if ok, _ := defaultRecommendationWorthGate(ctx, behavior.Recommendation{
+		SafeTitle: "Check", SafeSummary: "error: connection refused",
+	}); ok {
+		t.Fatal("expected error summary to fail worth gate")
+	}
+
+	// Proposal 1 -> completed while user is busy -> held (Gate 3).
+	if _, ok, err := store.OpportunityAt(ctx, "default", 1, behavior.Intent{
+		Project: "luckyagent", Goal: "g1", Question: "Question one?", AcceptanceCriteria: []string{"ok"},
+	}, now); err != nil || !ok {
+		t.Fatalf("OpportunityAt 1: ok=%v err=%v", ok, err)
+	}
+	q := autonomy.NewTaskQueue(16)
+	reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", now, proactiveReconcileOptions{ActivityState: "busy"})
+	tasks := q.ListAll()
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 task, got %d", len(tasks))
+	}
+	if err := q.Complete(tasks[0].ID, "这是一份有明确动作建议的研究摘要内容"); err != nil {
+		t.Fatalf("q.Complete: %v", err)
+	}
+	reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", now.Add(2*time.Second), proactiveReconcileOptions{ActivityState: "busy"})
+	if eligible, _ := store.ListRecommendations(ctx, "default", behavior.RecStateEligible); len(eligible) != 0 {
+		t.Fatalf("expected 0 eligible while busy, got %d", len(eligible))
+	}
+
+	// Proposal 2 -> ready task gets suspended when grant is revoked.
+	if _, ok, err := store.OpportunityAt(ctx, "default", 1, behavior.Intent{
+		Project: "luckyagent", Goal: "g2", Question: "Question two?", AcceptanceCriteria: []string{"ok"},
+	}, now); err != nil || !ok {
+		t.Fatalf("OpportunityAt 2: ok=%v err=%v", ok, err)
+	}
+	reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", now.Add(3*time.Second), proactiveReconcileOptions{ActivityState: "idle"})
+	collector, err := behavior.NewCollector(store, &behavior.Filter{}, nil, time.Hour)
+	if err != nil {
+		t.Fatalf("NewCollector: %v", err)
+	}
+	if _, err := collector.RevokeDevice(ctx, "default", behavior.SourceOwnFocus, "desk-1", now.Add(4*time.Second)); err != nil {
+		t.Fatalf("RevokeDevice: %v", err)
+	}
+	reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", now.Add(5*time.Second), proactiveReconcileOptions{ActivityState: "idle"})
+	suspended := q.ListByState(autonomy.TaskSuspended)
+	if len(suspended) != 1 {
+		t.Fatalf("expected 1 suspended task after grant revocation, got %d", len(suspended))
 	}
 }

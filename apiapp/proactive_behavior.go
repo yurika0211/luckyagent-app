@@ -134,6 +134,33 @@ func (s *Server) closeProactiveBehavior() error {
 	return nil
 }
 
+func (s *Server) recordBehaviorUserActivity() {
+	if s == nil {
+		return
+	}
+	s.behaviorLastChatUnix.Store(time.Now().UTC().UnixNano())
+}
+
+func (s *Server) behaviorActivityState(now time.Time) string {
+	if s == nil {
+		return "idle"
+	}
+	if last := s.behaviorLastChatUnix.Load(); last > 0 {
+		if now.Sub(time.Unix(0, last).UTC()) < 30*time.Second {
+			return "busy"
+		}
+	}
+	return "idle"
+}
+
+type proactiveReconcileOptions struct {
+	ActivityState string
+	TaskValidity  time.Duration
+	MaxTokens     int
+	MaxActiveTime time.Duration
+	WorthFn       behavior.WorthSendingFunc
+}
+
 func (s *Server) syncProposalsToQueue(ctx context.Context, store *behavior.Store, scopeID string) {
 	if store == nil || s.agent == nil || s.agent.Autonomy() == nil {
 		return
@@ -149,7 +176,21 @@ func (s *Server) syncProposalsToQueue(ctx context.Context, store *behavior.Store
 			if q == nil {
 				continue
 			}
-			reconcileProactiveTasksAndRecommendations(ctx, store, q, scopeID, time.Now().UTC())
+			now := time.Now().UTC()
+			opts := proactiveReconcileOptions{
+				ActivityState: s.behaviorActivityState(now),
+				MaxActiveTime: 5 * time.Minute,
+			}
+			if s.agent.Config() != nil {
+				bcfg := s.agent.Config().Get().Behavior
+				if bcfg.TaskValiditySeconds != nil && *bcfg.TaskValiditySeconds > 0 {
+					opts.TaskValidity = time.Duration(*bcfg.TaskValiditySeconds) * time.Second
+				}
+				if bcfg.DailyTokenLimit != nil && *bcfg.DailyTokenLimit > 0 {
+					opts.MaxTokens = *bcfg.DailyTokenLimit
+				}
+			}
+			reconcileProactiveTasksAndRecommendations(ctx, store, q, scopeID, now, opts)
 		}
 	}
 }
@@ -160,6 +201,7 @@ func reconcileProactiveTasksAndRecommendations(
 	q *autonomy.TaskQueue,
 	scopeID string,
 	now time.Time,
+	opts proactiveReconcileOptions,
 ) {
 	if store == nil || q == nil {
 		return
@@ -167,8 +209,14 @@ func reconcileProactiveTasksAndRecommendations(
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	activityState := strings.TrimSpace(opts.ActivityState)
+	if activityState == "" {
+		activityState = "idle"
+	}
 
-	// 1. Enqueue open research proposals idempotently.
+	headSnap, hasHeadSnap, _ := store.LatestSnapshot(ctx, scopeID, now)
+
+	// 1. Enqueue open research proposals idempotently with full grant lineage, budget, and validity.
 	if proposals, err := store.ListProposals(ctx, scopeID, true); err == nil {
 		for _, prop := range proposals {
 			title := strings.TrimSpace(prop.Question)
@@ -178,24 +226,83 @@ func reconcileProactiveTasksAndRecommendations(
 			if title == "" || prop.SnapshotSeq == 0 {
 				continue
 			}
-			task, _, err := q.SubmitProactive(prop.ProposalID, title, prop.ExpectedOutput, int64(prop.SnapshotSeq))
+
+			var taskOpts autonomy.ProactiveTaskOptions
+			if opts.MaxTokens > 0 {
+				taskOpts.MaxTokens = opts.MaxTokens
+			}
+			if opts.MaxActiveTime > 0 {
+				taskOpts.MaxActiveTime = opts.MaxActiveTime
+			}
+			if opts.TaskValidity > 0 {
+				taskOpts.ValidUntil = now.Add(opts.TaskValidity)
+			}
+			if hasHeadSnap && headSnap.Seq == prop.SnapshotSeq && !headSnap.ValidUntil.IsZero() {
+				if taskOpts.ValidUntil.IsZero() || headSnap.ValidUntil.Before(taskOpts.ValidUntil) {
+					taskOpts.ValidUntil = headSnap.ValidUntil
+				}
+			}
+
+			task, _, err := q.SubmitProactiveWithOptions(prop.ProposalID, title, prop.ExpectedOutput, int64(prop.SnapshotSeq), taskOpts)
 			if err != nil || task == nil {
 				continue
 			}
-			if existing, bindErr := store.GetProactiveTaskBinding(ctx, task.ID); bindErr == nil && existing.State == behavior.TaskBindingCompleted {
+
+			existing, bindErr := store.GetProactiveTaskBinding(ctx, task.ID)
+			if bindErr == nil && existing.State == behavior.TaskBindingCompleted {
 				continue
 			}
+
+			grantSource := existing.GrantSource
+			grantDeviceID := existing.GrantDeviceID
+			grantGen := existing.GrantGeneration
+			if hasHeadSnap && headSnap.Seq == prop.SnapshotSeq {
+				if grantSource == "" {
+					grantSource = headSnap.Source
+				}
+				if grantDeviceID == "" {
+					grantDeviceID = headSnap.DeviceID
+				}
+				if grantGen == 0 {
+					grantGen = headSnap.GrantGeneration
+				}
+			}
+
 			_ = store.BindProactiveTask(ctx, behavior.ProactiveTaskBinding{
-				TaskID:      task.ID,
-				ScopeID:     scopeID,
-				ProposalID:  prop.ProposalID,
-				SnapshotSeq: prop.SnapshotSeq,
-				State:       behavior.TaskBindingRunning,
+				TaskID:          task.ID,
+				ScopeID:         scopeID,
+				ProposalID:      prop.ProposalID,
+				SnapshotSeq:     prop.SnapshotSeq,
+				GrantSource:     grantSource,
+				GrantDeviceID:   grantDeviceID,
+				GrantGeneration: grantGen,
+				State:           behavior.TaskBindingRunning,
 			}, now)
 		}
 	}
 
+	// 1b. Enforce revocation / stale-intent pause on ready or running proactive tasks.
+	for _, state := range []autonomy.TaskState{autonomy.TaskReady, autonomy.TaskInProgress} {
+		for _, task := range q.ListByState(state) {
+			if task == nil || task.ID == "" {
+				continue
+			}
+			binding, err := store.GetProactiveTaskBinding(ctx, task.ID)
+			if err != nil || binding.ScopeID != scopeID || binding.State == behavior.TaskBindingCompleted {
+				continue
+			}
+			canResume, _ := store.CanResumeSnapshot(ctx, scopeID, binding.SnapshotSeq, now)
+			if binding.PauseRequested || !canResume {
+				_ = q.SuspendProactive(task.ID, "grant revoked or intent stale", int64(binding.SnapshotSeq))
+				binding.State = behavior.TaskBindingSuspended
+				_ = store.BindProactiveTask(ctx, binding, now)
+			}
+		}
+	}
+
 	// 2. Stage recommendations for newly completed bound proactive tasks.
+	// StageRecommendation runs BEFORE marking TaskBindingCompleted so a transient
+	// staging failure retries cleanly on the next tick instead of losing results.
 	for _, task := range q.ListByState(autonomy.TaskDone) {
 		if task == nil || task.ID == "" {
 			continue
@@ -220,12 +327,22 @@ func reconcileProactiveTasksAndRecommendations(
 			safeSummary = safeTitle
 		}
 
-		binding.State = behavior.TaskBindingCompleted
-		binding.ResultSummary = safeSummary
-		if err := store.BindProactiveTask(ctx, binding, now); err != nil {
-			continue
+		grantSource := binding.GrantSource
+		grantDeviceID := binding.GrantDeviceID
+		grantGen := binding.GrantGeneration
+		if hasHeadSnap && headSnap.Seq == binding.SnapshotSeq {
+			if grantSource == "" {
+				grantSource = headSnap.Source
+			}
+			if grantDeviceID == "" {
+				grantDeviceID = headSnap.DeviceID
+			}
+			if grantGen == 0 {
+				grantGen = headSnap.GrantGeneration
+			}
 		}
-		_, _ = store.StageRecommendation(ctx, behavior.Recommendation{
+
+		if _, err := store.StageRecommendation(ctx, behavior.Recommendation{
 			RecommendationID:   "rec-" + task.ID,
 			ScopeID:            scopeID,
 			TaskID:             task.ID,
@@ -234,15 +351,25 @@ func reconcileProactiveTasksAndRecommendations(
 			SafeTitle:          safeTitle,
 			SafeSummary:        safeSummary,
 			EvaluatedIntentSeq: binding.SnapshotSeq,
-			GrantSource:        binding.GrantSource,
-			GrantDeviceID:      binding.GrantDeviceID,
-			GrantGeneration:    binding.GrantGeneration,
-		}, now)
+			GrantSource:        grantSource,
+			GrantDeviceID:      grantDeviceID,
+			GrantGeneration:    grantGen,
+		}, now); err != nil {
+			continue
+		}
+
+		binding.GrantSource = grantSource
+		binding.GrantDeviceID = grantDeviceID
+		binding.GrantGeneration = grantGen
+		binding.State = behavior.TaskBindingCompleted
+		binding.ResultSummary = safeSummary
+		_ = store.BindProactiveTask(ctx, binding, now)
 	}
 
 	// 3. Evaluate held/eligible recommendations through the three gates.
-	worthFn := func(_ context.Context, rec behavior.Recommendation) (bool, error) {
-		return strings.TrimSpace(rec.SafeTitle) != "" && strings.TrimSpace(rec.SafeSummary) != "", nil
+	worthFn := opts.WorthFn
+	if worthFn == nil {
+		worthFn = defaultRecommendationWorthGate
 	}
 	activityFn := func(activity string) bool {
 		return activity != "dnd" && activity != "busy"
@@ -253,9 +380,30 @@ func reconcileProactiveTasksAndRecommendations(
 			continue
 		}
 		for _, rec := range recs {
-			_, _ = store.EvaluateRecommendation(ctx, scopeID, rec.RecommendationID, "idle", "v1", worthFn, activityFn, now)
+			_, _ = store.EvaluateRecommendation(ctx, scopeID, rec.RecommendationID, activityState, "v1", worthFn, activityFn, now)
 		}
 	}
+}
+
+func defaultRecommendationWorthGate(_ context.Context, rec behavior.Recommendation) (bool, error) {
+	title := strings.TrimSpace(rec.SafeTitle)
+	summary := strings.TrimSpace(rec.SafeSummary)
+	if title == "" || summary == "" {
+		return false, nil
+	}
+	if strings.EqualFold(summary, title) {
+		return false, nil
+	}
+	if len([]rune(summary)) < 12 {
+		return false, nil
+	}
+	lower := strings.ToLower(summary)
+	for _, marker := range []string{"error:", "failed:", "panic:", "timed out", "unauthorized", "completed", "task done"} {
+		if lower == marker || strings.HasPrefix(lower, marker) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func sanitizeRecommendationText(raw string, maxRunes int) string {
