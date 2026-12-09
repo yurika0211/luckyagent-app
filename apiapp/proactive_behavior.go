@@ -101,6 +101,11 @@ func (s *Server) initProactiveBehavior() {
 	}
 
 	if controller != nil {
+		if s.agent.Autonomy() != nil {
+			if err := s.agent.StartAutonomy(ctx); err != nil {
+				logger.Warn("proactive autonomy worker pool start skipped", "error", err)
+			}
+		}
 		if err := controller.Start(ctx); err != nil {
 			if strings.Contains(err.Error(), "address already in use") {
 				// Agent already owns the standalone behavior listener; keep syncing proposals and recommendations.
