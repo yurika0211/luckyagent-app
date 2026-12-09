@@ -114,6 +114,8 @@ type Server struct {
 	behaviorStop         context.CancelFunc
 	behaviorLastChatUnix atomic.Int64
 	sessionOwnership     *agent.SessionOwnershipRegistry
+	outOfAppMu           sync.RWMutex
+	outOfAppChannels     []ProactiveOutOfAppChannel
 }
 
 // ServerStats 服务器统计

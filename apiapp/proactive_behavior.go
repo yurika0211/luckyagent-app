@@ -235,6 +235,7 @@ func (s *Server) syncProposalsToQueue(ctx context.Context, store *behavior.Store
 				}
 			}
 			reconcileProactiveTasksAndRecommendations(ctx, store, q, scopeID, now, opts)
+			s.deliverEligibleOutOfApp(ctx, store, scopeID, now)
 		}
 	}
 }
@@ -285,6 +286,22 @@ func reconcileProactiveTasksAndRecommendations(
 			if opts.MaxActiveTime > 0 {
 				taskOpts.MaxActiveTime = opts.MaxActiveTime
 			}
+			expectedOutput := prop.ExpectedOutput
+			if prop.Mode == behavior.ActionInvestigate {
+				if taskOpts.MaxActiveTime == 0 || taskOpts.MaxActiveTime > 90*time.Second {
+					taskOpts.MaxActiveTime = 90 * time.Second
+				}
+				if taskOpts.MaxTokens > 0 {
+					capTokens := taskOpts.MaxTokens / 4
+					if capTokens < 1500 {
+						capTokens = 1500
+					}
+					if capTokens < taskOpts.MaxTokens {
+						taskOpts.MaxTokens = capTokens
+					}
+				}
+				expectedOutput = "[MODE: investigate — READ-ONLY] Only inspect relevant context using read-only tools; do NOT modify files or perform external writes. Converge concisely.\n" + expectedOutput
+			}
 			if opts.TaskValidity > 0 {
 				taskOpts.ValidUntil = now.Add(opts.TaskValidity)
 			}
@@ -294,7 +311,7 @@ func reconcileProactiveTasksAndRecommendations(
 				}
 			}
 
-			task, _, err := q.SubmitProactiveWithOptions(prop.ProposalID, title, prop.ExpectedOutput, int64(prop.SnapshotSeq), taskOpts)
+			task, _, err := q.SubmitProactiveWithOptions(prop.ProposalID, title, expectedOutput, int64(prop.SnapshotSeq), taskOpts)
 			if err != nil || task == nil {
 				continue
 			}
@@ -488,14 +505,14 @@ func (s *Server) productionRecommendationWorthGate() behavior.WorthSendingFunc {
 				Content: "Title: " + rec.SafeTitle + "\nSummary: " + rec.SafeSummary,
 			},
 		})
-		if callErr != nil || resp == nil {
-			return true, nil
+		if callErr != nil {
+			return false, callErr
+		}
+		if resp == nil {
+			return false, errors.New("worth gate: empty provider response")
 		}
 		ans := strings.ToUpper(strings.TrimSpace(resp.Content))
-		if strings.HasPrefix(ans, "NO") {
-			return false, nil
-		}
-		return true, nil
+		return strings.HasPrefix(ans, "YES"), nil
 	}
 }
 
@@ -545,6 +562,7 @@ func (s *Server) registerProactiveBehaviorRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/proactive/recommendations/claim", s.handleProactiveRecommendationClaim)
 	mux.HandleFunc("/api/v1/proactive/recommendations/ack", s.handleProactiveRecommendationAck)
 	mux.HandleFunc("/api/v1/proactive/recommendations/reconcile", s.handleProactiveRecommendationReconcile)
+	mux.HandleFunc("/api/v1/proactive/delivery/grant", s.handleProactiveDeliveryGrant)
 }
 
 func (s *Server) handleBehaviorIngress(w http.ResponseWriter, r *http.Request) {
