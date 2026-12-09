@@ -285,7 +285,7 @@ func TestOutOfAppFailedDeliveryNotConsumedAndNoExecutionEvidenceBlocked(t *testi
 		t.Fatalf("expected failed delivery log entry, got %+v", srv.outOfAppDeliveryLogs)
 	}
 
-	// 2. TaskDone with 0 operations and 0 tokens must NOT stage a recommendation.
+	// 2. TaskDone with TokensUsed>0 but 0 completed tool operations must NOT stage a recommendation.
 	q := autonomy.NewTaskQueue(4)
 	task, _, err := q.SubmitProactiveWithOptions("prop-empty", "empty inv", "[MODE: investigate — READ-ONLY] check", int64(batch.Seq), autonomy.ProactiveTaskOptions{})
 	if err != nil {
@@ -297,6 +297,8 @@ func TestOutOfAppFailedDeliveryNotConsumedAndNoExecutionEvidenceBlocked(t *testi
 		State: behavior.TaskBindingRunning,
 	}, t0)
 	_, _ = q.ClaimTask(task.ID, "w1")
+	_ = q.AdmitProactiveCall(task.ID, 1, 100, t0)
+	_ = q.FinishProactiveCall(task.ID, 1, 100, 90, time.Second)
 	_ = q.Complete(task.ID, "guessed summary without tool calls")
 	reconcileProactiveTasksAndRecommendations(ctx, store, q, "u2", t0.Add(2*time.Minute), proactiveReconcileOptions{
 		ActivityState: "idle",

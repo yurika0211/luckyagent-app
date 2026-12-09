@@ -288,19 +288,24 @@ func reconcileProactiveTasksAndRecommendations(
 			}
 			expectedOutput := prop.ExpectedOutput
 			if prop.Mode == behavior.ActionInvestigate {
-				if taskOpts.MaxActiveTime == 0 || taskOpts.MaxActiveTime > 90*time.Second {
-					taskOpts.MaxActiveTime = 90 * time.Second
+				if taskOpts.MaxActiveTime == 0 || taskOpts.MaxActiveTime > 60*time.Second {
+					taskOpts.MaxActiveTime = 60 * time.Second
 				}
 				if taskOpts.MaxTokens > 0 {
 					capTokens := taskOpts.MaxTokens / 4
-					if capTokens < 1500 {
-						capTokens = 1500
+					if capTokens > 24000 {
+						capTokens = 24000
+					}
+					if capTokens < 4000 {
+						capTokens = taskOpts.MaxTokens
 					}
 					if capTokens < taskOpts.MaxTokens {
 						taskOpts.MaxTokens = capTokens
 					}
+				} else {
+					taskOpts.MaxTokens = 24000
 				}
-				expectedOutput = "[MODE: investigate — READ-ONLY] Only inspect relevant context using read-only tools; do NOT modify files or perform external writes. Converge concisely.\n" + expectedOutput
+				expectedOutput = "[MODE: investigate — READ-ONLY] Run at most 2-3 read-only tool calls (e.g. file_read, grep_search) to inspect the target path and verify the hypothesis, then immediately summarize concrete findings concisely. Do NOT loop directory listings.\n" + expectedOutput
 			}
 			if opts.TaskValidity > 0 {
 				taskOpts.ValidUntil = now.Add(opts.TaskValidity)
@@ -416,12 +421,20 @@ func reconcileProactiveTasksAndRecommendations(
 		if binding.State == behavior.TaskBindingCompleted {
 			continue
 		}
-		// For investigate tasks, require real execution evidence (model tokens
-		// or tool operations) before staging a recommendation.
+		// For investigate tasks, require real tool-execution evidence (completed
+		// operations + non-empty result + no error), never Token usage alone.
 		isInvestigate := strings.EqualFold(strings.TrimSpace(task.Metadata["proactive_mode"]), behavior.ActionInvestigate) ||
 			strings.HasPrefix(strings.TrimSpace(task.Description), "[MODE: investigate")
-		if isInvestigate && len(task.Operations) == 0 && task.TokensUsed <= 0 {
-			continue
+		if isInvestigate {
+			completedOps := 0
+			for _, op := range task.Operations {
+				if op.State == "completed" {
+					completedOps++
+				}
+			}
+			if completedOps == 0 || strings.TrimSpace(task.Result) == "" || strings.TrimSpace(task.Error) != "" {
+				continue
+			}
 		}
 		safeTitle := sanitizeRecommendationText(task.Title, 80)
 		if safeTitle == "" {
