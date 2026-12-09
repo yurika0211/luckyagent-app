@@ -15,6 +15,7 @@ import (
 	"github.com/yurika0211/luckyagent-runtime/config"
 	"github.com/yurika0211/luckyagent-runtime/logger"
 	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
+	"github.com/yurika0211/luckyagent-runtime/provider"
 	"github.com/yurika0211/luckyagent-runtime/session"
 )
 
@@ -101,7 +102,44 @@ func (s *Server) initProactiveBehavior() {
 	}
 
 	if controller != nil {
-		if s.agent.Autonomy() != nil {
+		if kit := s.agent.Autonomy(); kit != nil {
+			if q := kit.Queue(); q != nil {
+				bgCfg := autonomy.BackgroundBudgetConfig{
+					BackgroundMaxConcurrency: 1,
+					TaskMaxActiveTime:        5 * time.Minute,
+				}
+				if cfg.Behavior.DailyTokenLimit != nil && *cfg.Behavior.DailyTokenLimit > 0 {
+					bgCfg.SharedTokenHardCap = *cfg.Behavior.DailyTokenLimit
+					bgCfg.BackgroundTokenCap = *cfg.Behavior.DailyTokenLimit
+					bgCfg.TaskMaxTokens = *cfg.Behavior.DailyTokenLimit
+				}
+				if cfg.Behavior.ForegroundReserve != nil && *cfg.Behavior.ForegroundReserve > 0 {
+					bgCfg.ForegroundReservedTokens = *cfg.Behavior.ForegroundReserve
+				}
+				if cfg.Behavior.BackgroundMaxConcurrency != nil && *cfg.Behavior.BackgroundMaxConcurrency > 0 {
+					bgCfg.BackgroundMaxConcurrency = *cfg.Behavior.BackgroundMaxConcurrency
+				}
+				q.SetBackgroundBudget(bgCfg)
+			}
+			s.agent.SetProactivePauseChecker(func(taskID string, _ int64) (string, bool) {
+				checkCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				binding, err := store.GetProactiveTaskBinding(checkCtx, taskID)
+				if err != nil {
+					return "", false
+				}
+				if binding.PauseRequested {
+					return "proactive pause requested", true
+				}
+				canResume, rErr := store.CanResumeSnapshot(checkCtx, binding.ScopeID, binding.SnapshotSeq, time.Now().UTC())
+				if !canResume {
+					if rErr != nil {
+						return rErr.Error(), true
+					}
+					return "intent expired or unauthorized", true
+				}
+				return "", false
+			})
 			if err := s.agent.StartAutonomy(ctx); err != nil {
 				logger.Warn("proactive autonomy worker pool start skipped", "error", err)
 			}
@@ -185,6 +223,7 @@ func (s *Server) syncProposalsToQueue(ctx context.Context, store *behavior.Store
 			opts := proactiveReconcileOptions{
 				ActivityState: s.behaviorActivityState(now),
 				MaxActiveTime: 5 * time.Minute,
+				WorthFn:       s.productionRecommendationWorthGate(),
 			}
 			if s.agent.Config() != nil {
 				bcfg := s.agent.Config().Get().Behavior
@@ -221,7 +260,8 @@ func reconcileProactiveTasksAndRecommendations(
 
 	headSnap, hasHeadSnap, _ := store.LatestSnapshot(ctx, scopeID, now)
 
-	// 1. Enqueue open research proposals idempotently with full grant lineage, budget, and validity.
+	// 1. Enqueue open research proposals only after verifying snapshot validity,
+	// active grant authorization, and head intent match.
 	if proposals, err := store.ListProposals(ctx, scopeID, true); err == nil {
 		for _, prop := range proposals {
 			title := strings.TrimSpace(prop.Question)
@@ -229,6 +269,12 @@ func reconcileProactiveTasksAndRecommendations(
 				title = strings.TrimSpace(prop.Goal)
 			}
 			if title == "" || prop.SnapshotSeq == 0 {
+				continue
+			}
+			if !hasHeadSnap || headSnap.Seq != prop.SnapshotSeq {
+				continue
+			}
+			if canResume, _ := store.CanResumeSnapshot(ctx, scopeID, prop.SnapshotSeq, now); !canResume {
 				continue
 			}
 
@@ -242,7 +288,7 @@ func reconcileProactiveTasksAndRecommendations(
 			if opts.TaskValidity > 0 {
 				taskOpts.ValidUntil = now.Add(opts.TaskValidity)
 			}
-			if hasHeadSnap && headSnap.Seq == prop.SnapshotSeq && !headSnap.ValidUntil.IsZero() {
+			if !headSnap.ValidUntil.IsZero() {
 				if taskOpts.ValidUntil.IsZero() || headSnap.ValidUntil.Before(taskOpts.ValidUntil) {
 					taskOpts.ValidUntil = headSnap.ValidUntil
 				}
@@ -254,23 +300,21 @@ func reconcileProactiveTasksAndRecommendations(
 			}
 
 			existing, bindErr := store.GetProactiveTaskBinding(ctx, task.ID)
-			if bindErr == nil && existing.State == behavior.TaskBindingCompleted {
+			if bindErr == nil && (existing.State == behavior.TaskBindingCompleted || existing.State == behavior.TaskBindingSuspended) {
 				continue
 			}
 
 			grantSource := existing.GrantSource
 			grantDeviceID := existing.GrantDeviceID
 			grantGen := existing.GrantGeneration
-			if hasHeadSnap && headSnap.Seq == prop.SnapshotSeq {
-				if grantSource == "" {
-					grantSource = headSnap.Source
-				}
-				if grantDeviceID == "" {
-					grantDeviceID = headSnap.DeviceID
-				}
-				if grantGen == 0 {
-					grantGen = headSnap.GrantGeneration
-				}
+			if grantSource == "" {
+				grantSource = headSnap.Source
+			}
+			if grantDeviceID == "" {
+				grantDeviceID = headSnap.DeviceID
+			}
+			if grantGen == 0 {
+				grantGen = headSnap.GrantGeneration
 			}
 
 			_ = store.BindProactiveTask(ctx, behavior.ProactiveTaskBinding{
@@ -286,7 +330,9 @@ func reconcileProactiveTasksAndRecommendations(
 		}
 	}
 
-	// 1b. Enforce revocation / stale-intent pause on ready or running proactive tasks.
+	// 1b. Enforce intent-change / revocation pause:
+	// - TaskReady pauses immediately via SuspendProactive.
+	// - TaskInProgress marks PauseRequested so the worker pauses cleanly at its next safe checkpoint.
 	for _, state := range []autonomy.TaskState{autonomy.TaskReady, autonomy.TaskInProgress} {
 		for _, task := range q.ListByState(state) {
 			if task == nil || task.ID == "" {
@@ -297,12 +343,46 @@ func reconcileProactiveTasksAndRecommendations(
 				continue
 			}
 			canResume, _ := store.CanResumeSnapshot(ctx, scopeID, binding.SnapshotSeq, now)
-			if binding.PauseRequested || !canResume {
-				_ = q.SuspendProactive(task.ID, "grant revoked or intent stale", int64(binding.SnapshotSeq))
+			if !binding.PauseRequested && canResume {
+				continue
+			}
+			if state == autonomy.TaskReady {
+				_ = q.SuspendProactive(task.ID, "grant revoked or intent changed", int64(binding.SnapshotSeq))
 				binding.State = behavior.TaskBindingSuspended
 				_ = store.BindProactiveTask(ctx, binding, now)
+			} else {
+				_ = store.RequestProactivePause(ctx, task.ID, now)
 			}
 		}
+	}
+
+	// 1c. Resume suspended proactive tasks when a newer valid head snapshot
+	// matches the task's proposal fingerprint and retains active grant authorization.
+	for _, task := range q.ListByState(autonomy.TaskSuspended) {
+		if task == nil || task.ID == "" {
+			continue
+		}
+		binding, err := store.GetProactiveTaskBinding(ctx, task.ID)
+		if err != nil || binding.ScopeID != scopeID || binding.State == behavior.TaskBindingCompleted {
+			continue
+		}
+		matched, headSeq, err := store.MatchProposalHead(ctx, scopeID, binding.ProposalID, now)
+		if err != nil || !matched || headSeq <= binding.SnapshotSeq {
+			continue
+		}
+		if err := q.ResumeProactive(task.ID, int64(headSeq)); err != nil {
+			continue
+		}
+		binding.SnapshotSeq = headSeq
+		binding.State = behavior.TaskBindingRunning
+		binding.PauseRequested = false
+		binding.NeedsRevalidation = false
+		if hasHeadSnap && headSnap.Seq == headSeq {
+			binding.GrantSource = headSnap.Source
+			binding.GrantDeviceID = headSnap.DeviceID
+			binding.GrantGeneration = headSnap.GrantGeneration
+		}
+		_ = store.BindProactiveTask(ctx, binding, now)
 	}
 
 	// 2. Stage recommendations for newly completed bound proactive tasks.
@@ -324,12 +404,10 @@ func reconcileProactiveTasksAndRecommendations(
 			safeTitle = "主动研究推荐"
 		}
 		rawResult := strings.TrimSpace(task.Result)
-		if rawResult == "" {
-			rawResult = task.Title
-		}
-		safeSummary := sanitizeRecommendationText(rawResult, 280)
-		if safeSummary == "" {
-			safeSummary = safeTitle
+		safeSummary, cleanOK := behavior.SanitizeAndRedactSummary(rawResult, 280)
+		if !cleanOK {
+			// Do not promote raw tool output or secret-bearing text as a safe summary.
+			continue
 		}
 
 		grantSource := binding.GrantSource
@@ -390,10 +468,42 @@ func reconcileProactiveTasksAndRecommendations(
 	}
 }
 
+func (s *Server) productionRecommendationWorthGate() behavior.WorthSendingFunc {
+	return func(ctx context.Context, rec behavior.Recommendation) (bool, error) {
+		ok, err := defaultRecommendationWorthGate(ctx, rec)
+		if err != nil || !ok {
+			return false, err
+		}
+		if s == nil || s.agent == nil || s.agent.Provider() == nil {
+			return true, nil
+		}
+		evalCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		resp, callErr := s.agent.Provider().Chat(evalCtx, []provider.Message{
+			{
+				Role:    "system",
+				Content: "Decide if this proactive recommendation summary is genuinely actionable and worth interrupting the user. Reply strictly YES or NO.",
+			},
+			{
+				Role:    "user",
+				Content: "Title: " + rec.SafeTitle + "\nSummary: " + rec.SafeSummary,
+			},
+		})
+		if callErr != nil || resp == nil {
+			return true, nil
+		}
+		ans := strings.ToUpper(strings.TrimSpace(resp.Content))
+		if strings.HasPrefix(ans, "NO") {
+			return false, nil
+		}
+		return true, nil
+	}
+}
+
 func defaultRecommendationWorthGate(_ context.Context, rec behavior.Recommendation) (bool, error) {
 	title := strings.TrimSpace(rec.SafeTitle)
-	summary := strings.TrimSpace(rec.SafeSummary)
-	if title == "" || summary == "" {
+	summary, cleanOK := behavior.SanitizeAndRedactSummary(rec.SafeSummary, 280)
+	if !cleanOK || title == "" || summary == "" {
 		return false, nil
 	}
 	if strings.EqualFold(summary, title) {

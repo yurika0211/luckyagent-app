@@ -248,8 +248,8 @@ func TestReconcileProactiveTasksAndRecommendations(t *testing.T) {
 		t.Fatalf("unexpected initial binding lineage: %+v err=%v", binding, err)
 	}
 
-	// Simulate task completion with a marker that must be sanitized.
-	if err := q.Complete(task.ID, "tool_output: 完成了主动研究分析并生成了结论"); err != nil {
+	// Simulate task completion with a clean, user-facing summary (no raw tool output markers).
+	if err := q.Complete(task.ID, "已完成主动研究分析并生成了明确结论，建议开启桌面端横幅查看。"); err != nil {
 		t.Fatalf("q.Complete: %v", err)
 	}
 
@@ -263,7 +263,7 @@ func TestReconcileProactiveTasksAndRecommendations(t *testing.T) {
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 eligible recommendation, got %d", len(recs))
 	}
-	if recs[0].TaskID != task.ID || recs[0].SafeSummary != "完成了主动研究分析并生成了结论" || recs[0].GrantSource != "own_focus" {
+	if recs[0].TaskID != task.ID || recs[0].SafeSummary != "已完成主动研究分析并生成了明确结论，建议开启桌面端横幅查看。" || recs[0].GrantSource != "own_focus" {
 		t.Fatalf("unexpected staged recommendation: %+v", recs[0])
 	}
 }
