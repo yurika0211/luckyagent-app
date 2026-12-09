@@ -527,7 +527,7 @@ func (s *Server) productionRecommendationWorthGate() behavior.WorthSendingFunc {
 		if s == nil || s.agent == nil || s.agent.Provider() == nil {
 			return true, nil
 		}
-		evalCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		evalCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		resp, callErr := s.agent.Provider().Chat(evalCtx, []provider.Message{
 			{
