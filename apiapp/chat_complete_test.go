@@ -179,6 +179,9 @@ func agentWithUpstream(t *testing.T, upstream http.HandlerFunc) *agent.Agent {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := a.SetSandboxMode("dev"); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = a.Close() })
 	return a
 }

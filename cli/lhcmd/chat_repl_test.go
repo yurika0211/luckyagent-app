@@ -42,6 +42,9 @@ func TestHandleCronCommandAddsExecutableShellJob(t *testing.T) {
 		t.Fatalf("appboot.New() error = %v", err)
 	}
 	defer a.Close()
+	if err := a.SetSandboxMode("dev"); err != nil {
+		t.Fatalf("SetSandboxMode() error = %v", err)
+	}
 
 	engine := a.CronEngine()
 	store := a.CronStore()
@@ -73,6 +76,9 @@ func TestHandleCronCommandAgentJobUsesAgentCronService(t *testing.T) {
 		t.Fatalf("appboot.New() error = %v", err)
 	}
 	defer a.Close()
+	if err := a.SetSandboxMode("dev"); err != nil {
+		t.Fatalf("SetSandboxMode() error = %v", err)
+	}
 
 	handled := handleCronCommand("add agent-job 每小时 agent: summarize yesterday logs", a.CronEngine(), a.CronStore(), a, agent.DefaultLoopConfig(), "")
 	if !handled {
@@ -105,6 +111,9 @@ func TestHandleCronCommandBindCurrentSession(t *testing.T) {
 		t.Fatalf("appboot.New() error = %v", err)
 	}
 	defer a.Close()
+	if err := a.SetSandboxMode("dev"); err != nil {
+		t.Fatalf("SetSandboxMode() error = %v", err)
+	}
 
 	handled := handleCronCommand("add --bind-current agent-job 每小时 agent: summarize yesterday logs", a.CronEngine(), a.CronStore(), a, agent.DefaultLoopConfig(), "session-123")
 	if !handled {
@@ -131,6 +140,9 @@ func TestHandleCronCommandBindExplicitSession(t *testing.T) {
 		t.Fatalf("appboot.New() error = %v", err)
 	}
 	defer a.Close()
+	if err := a.SetSandboxMode("dev"); err != nil {
+		t.Fatalf("SetSandboxMode() error = %v", err)
+	}
 
 	handled := handleCronCommand("add --session session-456 agent-job 每小时 agent: summarize yesterday logs", a.CronEngine(), a.CronStore(), a, agent.DefaultLoopConfig(), "")
 	if !handled {
@@ -157,6 +169,9 @@ func TestHandleCronCommandSupportsInlineChineseScheduleAndCommand(t *testing.T) 
 		t.Fatalf("appboot.New() error = %v", err)
 	}
 	defer a.Close()
+	if err := a.SetSandboxMode("dev"); err != nil {
+		t.Fatalf("SetSandboxMode() error = %v", err)
+	}
 
 	handled := handleCronCommand("add --session lh job1 每六个小时去调研一下智能体的论文", a.CronEngine(), a.CronStore(), a, agent.DefaultLoopConfig(), "")
 	if !handled {

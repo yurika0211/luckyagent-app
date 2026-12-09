@@ -114,6 +114,9 @@ func pluginCommandTestServer(t *testing.T) (*Server, func() []string) {
 	if err != nil {
 		t.Fatalf("new agent with installed starter: %v", err)
 	}
+	if err := a.SetSandboxMode("dev"); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = a.Close() })
 	s := New(a, DefaultServerConfig())
 	t.Cleanup(func() { _ = s.Stop() })

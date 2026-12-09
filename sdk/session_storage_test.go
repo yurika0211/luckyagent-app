@@ -65,6 +65,9 @@ func TestDeleteSessionCancelsEmbeddedAgentTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := a.inner.SetSandboxMode("dev"); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = a.Close() })
 	t.Cleanup(func() { close(release) })
 	id, err := a.NewSession()

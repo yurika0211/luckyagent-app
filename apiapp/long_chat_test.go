@@ -29,6 +29,9 @@ func longChatServer(t *testing.T, upstream http.HandlerFunc) *httptest.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := a.SetSandboxMode("dev"); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = a.Close() })
 	s := New(a, DefaultServerConfig())
 	httpServer := httptest.NewUnstartedServer(s.loggingMiddleware(http.HandlerFunc(s.handleChat)))

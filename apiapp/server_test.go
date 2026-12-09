@@ -74,6 +74,9 @@ func createTestAgent(t *testing.T) *agent.Agent {
 	if err != nil {
 		t.Fatalf("create agent: %v", err)
 	}
+	if err := a.SetSandboxMode("dev"); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = a.Close() })
 	return a
 }
@@ -862,6 +865,9 @@ func TestHandleChatSyncRunsLoopOncePerRequest(t *testing.T) {
 	a, err := appboot.New(mgr)
 	if err != nil {
 		t.Fatalf("create agent: %v", err)
+	}
+	if err := a.SetSandboxMode("dev"); err != nil {
+		t.Fatal(err)
 	}
 	s := New(a, DefaultServerConfig())
 

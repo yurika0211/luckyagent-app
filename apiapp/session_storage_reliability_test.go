@@ -160,6 +160,9 @@ func TestDeleteSessionCancelsHTTPAndWebSocketWork(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = a.Close() })
+			if err := a.SetSandboxMode("dev"); err != nil {
+				t.Fatal(err)
+			}
 			s := New(a, DefaultServerConfig())
 			t.Cleanup(func() { _ = s.Stop() })
 			sess := a.Sessions().Ensure("delete-in-flight")

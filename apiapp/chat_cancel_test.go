@@ -34,6 +34,9 @@ func TestSSECancellationAlwaysHasCancelledTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := a.SetSandboxMode("dev"); err != nil {
+		t.Fatal(err)
+	}
 	defer a.Close()
 	s := New(a, DefaultServerConfig())
 	defer s.Stop()
