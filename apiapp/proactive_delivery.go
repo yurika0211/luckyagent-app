@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,18 @@ const (
 	grantOutOfAppIM     = "out_of_app_im"
 	defaultDailyAttnCap = 3
 )
+
+// ProactiveDeliveryLogEntry records one out-of-app notification delivery
+// attempt, distinguishing daemon acceptance (with notification_id) from failure.
+type ProactiveDeliveryLogEntry struct {
+	RecommendationID string `json:"recommendation_id"`
+	Channel          string `json:"channel"`
+	DeviceID         string `json:"device_id"`
+	NotificationID   uint64 `json:"notification_id,omitempty"`
+	Status           string `json:"status"` // accepted_by_daemon | failed
+	Error            string `json:"error,omitempty"`
+	DeliveredAt      string `json:"delivered_at"`
+}
 
 // ProactiveOutOfAppChannel delivers an eligible, globally claimed recommendation
 // outside the LuckyAgent chat window (e.g. Linux desktop notification or IM).
@@ -54,7 +67,8 @@ func (s *Server) outOfAppChannelList() []ProactiveOutOfAppChannel {
 // LinuxDesktopNotifier delivers OS notifications via notify-send on Linux
 // desktop sessions when out_of_app_notify is explicitly authorized.
 type LinuxDesktopNotifier struct {
-	NotifyFunc func(ctx context.Context, title, body string) error
+	NotifyFunc         func(ctx context.Context, title, body string) error
+	LastNotificationID uint64
 }
 
 func (n *LinuxDesktopNotifier) Name() string     { return "linux_desktop_notify" }
@@ -80,8 +94,17 @@ func (n *LinuxDesktopNotifier) Deliver(ctx context.Context, rec behavior.Recomme
 	}
 	notifyCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(notifyCtx, "notify-send", "--app-name=LuckyAgent", rec.SafeTitle, rec.SafeSummary)
-	return cmd.Run()
+	cmd := exec.CommandContext(notifyCtx, "notify-send", "--print-id", "--app-name=LuckyAgent", rec.SafeTitle, rec.SafeSummary)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("notify-send failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	id, parseErr := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64)
+	if parseErr != nil || id == 0 {
+		return fmt.Errorf("notify-send did not return a valid notification id: %q", strings.TrimSpace(string(out)))
+	}
+	n.LastNotificationID = id
+	return nil
 }
 
 // IMOutOfAppChannel delivers eligible recommendations to an authorized IM chat.
@@ -142,12 +165,50 @@ func (s *Server) deliverEligibleOutOfApp(ctx context.Context, store *behavior.St
 			if err != nil || !claimed || claim.RecommendationID == "" {
 				continue
 			}
-			if delErr := ch.Deliver(ctx, rec); delErr == nil {
-				_, _ = store.AckDelivery(ctx, scopeID, rec.RecommendationID, ch.DeviceID(), claim.ClaimToken, now)
+			delErr := ch.Deliver(ctx, rec)
+			entry := ProactiveDeliveryLogEntry{
+				RecommendationID: rec.RecommendationID,
+				Channel:          ch.Name(),
+				DeviceID:         ch.DeviceID(),
+				DeliveredAt:      now.UTC().Format(time.RFC3339Nano),
 			}
+			if ld, ok := ch.(*LinuxDesktopNotifier); ok {
+				entry.NotificationID = ld.LastNotificationID
+			}
+			if delErr == nil {
+				entry.Status = "accepted_by_daemon"
+				_, _ = store.AckDelivery(ctx, scopeID, rec.RecommendationID, ch.DeviceID(), claim.ClaimToken, now)
+			} else {
+				entry.Status = "failed"
+				entry.Error = delErr.Error()
+			}
+			s.appendDeliveryLog(entry)
 			break
 		}
 	}
+}
+
+func (s *Server) appendDeliveryLog(entry ProactiveDeliveryLogEntry) {
+	if s == nil {
+		return
+	}
+	s.outOfAppMu.Lock()
+	defer s.outOfAppMu.Unlock()
+	s.outOfAppDeliveryLogs = append(s.outOfAppDeliveryLogs, entry)
+	if len(s.outOfAppDeliveryLogs) > 200 {
+		s.outOfAppDeliveryLogs = s.outOfAppDeliveryLogs[len(s.outOfAppDeliveryLogs)-200:]
+	}
+}
+
+func (s *Server) handleProactiveDeliveryLog(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.sendError(w, "method not allowed", http.StatusMethodNotAllowed, "")
+		return
+	}
+	s.outOfAppMu.RLock()
+	logs := append([]ProactiveDeliveryLogEntry(nil), s.outOfAppDeliveryLogs...)
+	s.outOfAppMu.RUnlock()
+	s.sendJSON(w, http.StatusOK, map[string]any{"deliveries": logs})
 }
 
 func (s *Server) handleProactiveDeliveryGrant(w http.ResponseWriter, r *http.Request) {

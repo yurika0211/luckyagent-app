@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yurika0211/luckyagent-orchestrator/autonomy"
 	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
 	"github.com/yurika0211/luckyagent-runtime/provider"
 )
@@ -166,4 +167,147 @@ type stubSnapModel struct {
 
 func (s *stubSnapModel) Recognize(_ context.Context, _ behavior.BehaviorBatch) (behavior.IntentSnapshot, error) {
 	return s.snap, nil
+}
+
+func TestWorthGateFailClosedAllErrorCases(t *testing.T) {
+	ctx := context.Background()
+	store, err := behavior.Open(t.TempDir() + "/behavior.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	col, _ := behavior.NewCollector(store, &behavior.Filter{}, nil, time.Hour)
+	t0 := time.Date(2026, 12, 9, 16, 0, 0, 0, time.UTC)
+	gen, _ := col.AuthorizeDevice(ctx, "u1", behavior.SourceForegroundApp, "desktop", t0)
+	_ = store.SetUpload(ctx, "u1", true, t0.Format(time.RFC3339Nano))
+	_, _ = col.Record(ctx, behavior.Observation{
+		EventID: "e1", DeviceID: "desktop", Source: behavior.SourceForegroundApp, AppID: "zed",
+		Summary: "Active app zed", ScopeID: "u1", GrantGeneration: gen, ObservedAt: t0,
+	}, t0)
+	batch, _ := store.Seal(ctx, "u1", 1, t0)
+	_, _ = store.Publish(ctx, behavior.Grant{Now: func() time.Time { return t0 }}, &stubSnapModel{snap: behavior.IntentSnapshot{
+		SnapshotID: "s1", ObservedUntil: t0, ValidUntil: t0.Add(time.Hour),
+		Intents: []behavior.Intent{{Project: "p", Goal: "g", Question: "q", Confidence: 0.9}},
+	}}, batch, t0)
+
+	rec := behavior.Recommendation{
+		RecommendationID: "rec-fg-1", ScopeID: "u1", TaskID: "t1", SessionID: "s1", ResultRef: "r1",
+		SafeTitle: "构建失败", SafeSummary: "检测到本地测试构建失败，建议排查。",
+		EvaluatedIntentSeq: batch.Seq, PolicyVersion: "v1",
+		GrantSource: string(behavior.SourceForegroundApp), GrantDeviceID: "desktop", GrantGeneration: gen,
+	}
+	_, _ = store.StageRecommendation(ctx, rec, t0)
+
+	cases := []struct {
+		name string
+		prov *failingWorthProvider
+		want string
+	}{
+		{"provider_error", &failingWorthProvider{err: errors.New("timeout")}, behavior.RecStateHeld},
+		{"empty_reply", &failingWorthProvider{reply: ""}, behavior.RecStateHeld},
+		{"non_yes_reply", &failingWorthProvider{reply: "MAYBE"}, behavior.RecStateHeld},
+		{"no_reply", &failingWorthProvider{reply: "NO"}, behavior.RecStateHeld},
+		{"yes_reply", &failingWorthProvider{reply: "YES"}, behavior.RecStateEligible},
+	}
+	for _, tc := range cases {
+		worthFn := func(c context.Context, r behavior.Recommendation) (bool, error) {
+			ok, err := defaultRecommendationWorthGate(c, r)
+			if err != nil || !ok {
+				return false, err
+			}
+			resp, callErr := tc.prov.Chat(c, nil)
+			if callErr != nil {
+				return false, callErr
+			}
+			if resp == nil {
+				return false, errors.New("empty")
+			}
+			return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(resp.Content)), "YES"), nil
+		}
+		_, _ = store.EvaluateRecommendation(ctx, "u1", rec.RecommendationID, "idle", "v-"+tc.name, worthFn, func(a string) bool { return a == "idle" }, t0.Add(time.Minute))
+		list, lerr := store.ListRecommendations(ctx, "u1", tc.want)
+		if lerr != nil || len(list) != 1 {
+			t.Fatalf("%s: expected 1 recommendation in state %s, got len=%d err=%v", tc.name, tc.want, len(list), lerr)
+		}
+	}
+}
+
+func TestOutOfAppFailedDeliveryNotConsumedAndNoExecutionEvidenceBlocked(t *testing.T) {
+	ctx := context.Background()
+	store, err := behavior.Open(t.TempDir() + "/behavior.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	col, _ := behavior.NewCollector(store, &behavior.Filter{}, nil, time.Hour)
+	t0 := time.Date(2026, 12, 9, 16, 10, 0, 0, time.UTC)
+	gen, _ := col.AuthorizeDevice(ctx, "u2", behavior.SourceForegroundApp, "desktop", t0)
+	_, _ = col.AuthorizeDevice(ctx, "u2", behavior.SourceKind(grantOutOfAppNotify), "desktop", t0)
+	_ = store.SetUpload(ctx, "u2", true, t0.Format(time.RFC3339Nano))
+	_, _ = col.Record(ctx, behavior.Observation{
+		EventID: "e2", DeviceID: "desktop", Source: behavior.SourceForegroundApp, AppID: "zed",
+		Summary: "Active app zed", ScopeID: "u2", GrantGeneration: gen, ObservedAt: t0,
+	}, t0)
+	batch, _ := store.Seal(ctx, "u2", 1, t0)
+	_, _ = store.Publish(ctx, behavior.Grant{Now: func() time.Time { return t0 }}, &stubSnapModel{snap: behavior.IntentSnapshot{
+		SnapshotID: "s2", ObservedUntil: t0, ValidUntil: t0.Add(time.Hour),
+		Intents: []behavior.Intent{{Project: "p", Goal: "g", Question: "q", Confidence: 0.9}},
+	}}, batch, t0)
+
+	// 1. Failed out-of-app delivery must NOT mark recommendation consumed.
+	rec := behavior.Recommendation{
+		RecommendationID: "rec-fail-1", ScopeID: "u2", TaskID: "t-fail", SessionID: "s-fail", ResultRef: "r-fail",
+		SafeTitle: "提醒", SafeSummary: "这是一条包含足够信息量的有效主动提醒。",
+		EvaluatedIntentSeq: batch.Seq, PolicyVersion: "v1",
+		GrantSource: string(behavior.SourceForegroundApp), GrantDeviceID: "desktop", GrantGeneration: gen,
+	}
+	_, _ = store.StageRecommendation(ctx, rec, t0)
+	_, _ = store.EvaluateRecommendation(ctx, "u2", rec.RecommendationID, "idle", "v1", defaultRecommendationWorthGate, func(a string) bool { return a == "idle" }, t0)
+
+	srv := &Server{behaviorStore: store, behaviorCollector: col, behaviorScopeID: "u2"}
+	srv.RegisterOutOfAppChannel(&LinuxDesktopNotifier{
+		NotifyFunc: func(_ context.Context, _, _ string) error {
+			return errors.New("dbus session unavailable")
+		},
+	})
+	srv.deliverEligibleOutOfApp(ctx, store, "u2", t0.Add(time.Minute))
+
+	consumedRecs, err := store.ListRecommendations(ctx, "u2", behavior.RecStateConsumed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(consumedRecs) != 0 {
+		t.Fatalf("failed delivery must NOT mark recommendation consumed, got %+v", consumedRecs)
+	}
+	if len(srv.outOfAppDeliveryLogs) != 1 || srv.outOfAppDeliveryLogs[0].Status != "failed" {
+		t.Fatalf("expected failed delivery log entry, got %+v", srv.outOfAppDeliveryLogs)
+	}
+
+	// 2. TaskDone with 0 operations and 0 tokens must NOT stage a recommendation.
+	q := autonomy.NewTaskQueue(4)
+	task, _, err := q.SubmitProactiveWithOptions("prop-empty", "empty inv", "[MODE: investigate — READ-ONLY] check", int64(batch.Seq), autonomy.ProactiveTaskOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.BindProactiveTask(ctx, behavior.ProactiveTaskBinding{
+		TaskID: task.ID, ScopeID: "u2", ProposalID: "prop-empty", SnapshotSeq: batch.Seq,
+		GrantSource: string(behavior.SourceForegroundApp), GrantDeviceID: "desktop", GrantGeneration: gen,
+		State: behavior.TaskBindingRunning,
+	}, t0)
+	_, _ = q.ClaimTask(task.ID, "w1")
+	_ = q.Complete(task.ID, "guessed summary without tool calls")
+	reconcileProactiveTasksAndRecommendations(ctx, store, q, "u2", t0.Add(2*time.Minute), proactiveReconcileOptions{
+		ActivityState: "idle",
+		WorthFn:       defaultRecommendationWorthGate,
+	})
+	for _, st := range []string{behavior.RecStateHeld, behavior.RecStateEligible, behavior.RecStateConsumed} {
+		list, _ := store.ListRecommendations(ctx, "u2", st)
+		for _, item := range list {
+			if item.TaskID == task.ID {
+				t.Fatalf("expected 0 recommendations for TaskDone with no tool/token evidence, got %+v", item)
+			}
+		}
+	}
 }

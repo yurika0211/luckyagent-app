@@ -116,6 +116,7 @@ type Server struct {
 	sessionOwnership     *agent.SessionOwnershipRegistry
 	outOfAppMu           sync.RWMutex
 	outOfAppChannels     []ProactiveOutOfAppChannel
+	outOfAppDeliveryLogs []ProactiveDeliveryLogEntry
 }
 
 // ServerStats 服务器统计

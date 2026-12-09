@@ -416,6 +416,13 @@ func reconcileProactiveTasksAndRecommendations(
 		if binding.State == behavior.TaskBindingCompleted {
 			continue
 		}
+		// For investigate tasks, require real execution evidence (model tokens
+		// or tool operations) before staging a recommendation.
+		isInvestigate := strings.EqualFold(strings.TrimSpace(task.Metadata["proactive_mode"]), behavior.ActionInvestigate) ||
+			strings.HasPrefix(strings.TrimSpace(task.Description), "[MODE: investigate")
+		if isInvestigate && len(task.Operations) == 0 && task.TokensUsed <= 0 {
+			continue
+		}
 		safeTitle := sanitizeRecommendationText(task.Title, 80)
 		if safeTitle == "" {
 			safeTitle = "主动研究推荐"
@@ -563,6 +570,7 @@ func (s *Server) registerProactiveBehaviorRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/proactive/recommendations/ack", s.handleProactiveRecommendationAck)
 	mux.HandleFunc("/api/v1/proactive/recommendations/reconcile", s.handleProactiveRecommendationReconcile)
 	mux.HandleFunc("/api/v1/proactive/delivery/grant", s.handleProactiveDeliveryGrant)
+	mux.HandleFunc("/api/v1/proactive/delivery/log", s.handleProactiveDeliveryLog)
 }
 
 func (s *Server) handleBehaviorIngress(w http.ResponseWriter, r *http.Request) {
