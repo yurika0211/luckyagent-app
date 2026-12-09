@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,9 +58,9 @@ func TestDependencyPlanWaitsAndCancelDoesNotSucceedDependent(t *testing.T) {
 	h.cancelledWork["sess"] = []string{"task-a", "task A"}
 	h.mu.Unlock()
 	runtime.plan = agent.TaskRelationPlan{Parallel: false, DependsOn: []string{"task-a"}, Reason: "needs A"}
-	plans := 0
+	var plans atomic.Int32
 	runtime.planFn = func(context.Context, []string, string) (agent.TaskRelationPlan, error) {
-		plans++
+		plans.Add(1)
 		return runtime.plan, runtime.err
 	}
 	started := make(chan struct{}, 1)
@@ -72,7 +73,7 @@ func TestDependencyPlanWaitsAndCancelDoesNotSucceedDependent(t *testing.T) {
 	}
 	mgr.Ensure("sess")
 	client := &Client{SessionID: "sess", Send: make(chan *Message, 8)}
-	if plans != 0 {
+	if plans.Load() != 0 {
 		t.Fatal("planner was asked before B was submitted")
 	}
 	if h.taskCanRunParallel("sess", "finish B from A") {
@@ -80,7 +81,7 @@ func TestDependencyPlanWaitsAndCancelDoesNotSucceedDependent(t *testing.T) {
 	}
 	data, _ := json.Marshal(ChatData{Message: "finish B from A", Stream: true})
 	h.HandleMessage(client, &Message{Type: TypeChat, ID: "task-b", SessionID: "sess", Data: data})
-	if plans == 0 {
+	if plans.Load() == 0 {
 		t.Fatal("idle planner was not asked after A was cancelled")
 	}
 	select {
@@ -200,5 +201,128 @@ func TestNoPlannerWaitsInsteadOfKeywordRelease(t *testing.T) {
 	}
 	if h.taskCanRunParallel("sess", "completely different request") {
 		t.Fatal("missing planner used a keyword fallback")
+	}
+}
+
+// A dependent task must stay queued while the task it names is running, and
+// must actually start once that task finishes. The old runner left
+// waiting=true forever, so the dependent step never ran.
+func TestDependentTaskStartsAfterDependencyFinishes(t *testing.T) {
+	mgr, err := session.NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan string, 4)
+	releaseA := make(chan struct{})
+	runtime := &planningRuntime{
+		stubAgentRuntime: stubAgentRuntime{
+			sessions: mgr,
+			tools:    tool.NewRegistry(),
+			chatStreamInputFn: func(_ context.Context, _ string, input agent.UserTurnInput) (<-chan agent.ChatEvent, error) {
+				started <- input.RoutingText
+				if strings.Contains(input.RoutingText, "task A") {
+					<-releaseA
+				}
+				ch := make(chan agent.ChatEvent, 1)
+				ch <- agent.ChatEvent{Type: agent.ChatEventDone, Content: "done"}
+				close(ch)
+				return ch, nil
+			},
+		},
+		plan: agent.TaskRelationPlan{Parallel: false, DependsOn: []string{"task A changes the API"}, Reason: "needs A", Source: "model"},
+	}
+	h := NewAgentHandler(runtime)
+	mgr.Ensure("sess")
+	client := &Client{SessionID: "sess", Send: make(chan *Message, 32)}
+	send := func(id, text string) {
+		t.Helper()
+		data, _ := json.Marshal(ChatData{Message: text, Stream: true})
+		h.HandleMessage(client, &Message{Type: TypeChat, ID: id, SessionID: "sess", Data: data})
+	}
+	send("task-a", "task A changes the API")
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("task A did not start")
+	}
+	send("task-c", "write tests for the API")
+	select {
+	case got := <-started:
+		t.Fatalf("dependent task started before its dependency finished: %q", got)
+	case <-time.After(500 * time.Millisecond):
+	}
+	close(releaseA)
+	select {
+	case got := <-started:
+		if !strings.Contains(got, "write tests") {
+			t.Fatalf("unexpected start after A finished: %q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("dependent task never started after its dependency completed")
+	}
+	if !h.WaitSession("sess", 3*time.Second) {
+		t.Fatal("session runs did not finish")
+	}
+}
+
+// Independent tasks run in parallel, but never beyond the concurrency limit.
+func TestIndependentTasksRespectConcurrencyLimit(t *testing.T) {
+	mgr, err := session.NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var running, peak atomic.Int32
+	started := make(chan string, 8)
+	release := make(chan struct{})
+	runtime := &planningRuntime{
+		stubAgentRuntime: stubAgentRuntime{
+			sessions: mgr,
+			tools:    tool.NewRegistry(),
+			chatStreamInputFn: func(_ context.Context, _ string, input agent.UserTurnInput) (<-chan agent.ChatEvent, error) {
+				n := running.Add(1)
+				for {
+					p := peak.Load()
+					if n <= p || peak.CompareAndSwap(p, n) {
+						break
+					}
+				}
+				started <- input.RoutingText
+				<-release
+				running.Add(-1)
+				ch := make(chan agent.ChatEvent, 1)
+				ch <- agent.ChatEvent{Type: agent.ChatEventDone, Content: "done"}
+				close(ch)
+				return ch, nil
+			},
+		},
+		plan: agent.TaskRelationPlan{Parallel: true, Reason: "independent", Source: "model"},
+	}
+	h := NewAgentHandler(runtime)
+	limit := h.maxConcurrentRuns()
+	mgr.Ensure("sess")
+	client := &Client{SessionID: "sess", Send: make(chan *Message, 64)}
+	total := limit + 2
+	for i := 0; i < total; i++ {
+		data, _ := json.Marshal(ChatData{Message: "independent job " + string(rune('a'+i)), Stream: true})
+		h.HandleMessage(client, &Message{Type: TypeChat, ID: "job-" + string(rune('a'+i)), SessionID: "sess", Data: data})
+	}
+	for i := 0; i < limit; i++ {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("only %d of %d allowed tasks started", i, limit)
+		}
+	}
+	select {
+	case got := <-started:
+		t.Fatalf("task started beyond the concurrency limit %d: %q", limit, got)
+	case <-time.After(500 * time.Millisecond):
+	}
+	close(release)
+	if !h.WaitSession("sess", 5*time.Second) {
+		t.Fatal("session runs did not finish")
+	}
+	if got := int(peak.Load()); got > limit {
+		t.Fatalf("peak concurrency %d exceeded limit %d", got, limit)
 	}
 }
