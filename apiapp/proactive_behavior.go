@@ -102,7 +102,12 @@ func (s *Server) initProactiveBehavior() {
 
 	if controller != nil {
 		if err := controller.Start(ctx); err != nil {
-			logger.Warn("proactive behavior controller start failed", "error", err)
+			if strings.Contains(err.Error(), "address already in use") {
+				// Agent already owns the standalone behavior listener; keep syncing proposals and recommendations.
+				go s.syncProposalsToQueue(ctx, store, scopeID)
+			} else {
+				logger.Warn("proactive behavior controller start failed", "error", err)
+			}
 		} else {
 			go s.syncProposalsToQueue(ctx, store, scopeID)
 		}
