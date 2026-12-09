@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/yurika0211/lucky-agent/agent"
+	"github.com/yurika0211/luckyagent-orchestrator/autonomy"
 	"github.com/yurika0211/luckyagent-runtime/bootstrap"
 	"github.com/yurika0211/luckyagent-runtime/config"
 	"github.com/yurika0211/luckyagent-runtime/logger"
@@ -143,32 +144,130 @@ func (s *Server) syncProposalsToQueue(ctx context.Context, store *behavior.Store
 			if q == nil {
 				continue
 			}
-			proposals, err := store.ListProposals(ctx, scopeID, true)
-			if err != nil {
-				continue
-			}
-			for _, prop := range proposals {
-				title := strings.TrimSpace(prop.Question)
-				if title == "" {
-					title = strings.TrimSpace(prop.Goal)
-				}
-				if title == "" || prop.SnapshotSeq == 0 {
-					continue
-				}
-				task, _, err := q.SubmitProactive(prop.ProposalID, title, prop.ExpectedOutput, int64(prop.SnapshotSeq))
-				if err != nil || task == nil {
-					continue
-				}
-				_ = store.BindProactiveTask(ctx, behavior.ProactiveTaskBinding{
-					TaskID:      task.ID,
-					ScopeID:     scopeID,
-					ProposalID:  prop.ProposalID,
-					SnapshotSeq: prop.SnapshotSeq,
-					State:       behavior.TaskBindingRunning,
-				}, time.Now().UTC())
-			}
+			reconcileProactiveTasksAndRecommendations(ctx, store, q, scopeID, time.Now().UTC())
 		}
 	}
+}
+
+func reconcileProactiveTasksAndRecommendations(
+	ctx context.Context,
+	store *behavior.Store,
+	q *autonomy.TaskQueue,
+	scopeID string,
+	now time.Time,
+) {
+	if store == nil || q == nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	// 1. Enqueue open research proposals idempotently.
+	if proposals, err := store.ListProposals(ctx, scopeID, true); err == nil {
+		for _, prop := range proposals {
+			title := strings.TrimSpace(prop.Question)
+			if title == "" {
+				title = strings.TrimSpace(prop.Goal)
+			}
+			if title == "" || prop.SnapshotSeq == 0 {
+				continue
+			}
+			task, _, err := q.SubmitProactive(prop.ProposalID, title, prop.ExpectedOutput, int64(prop.SnapshotSeq))
+			if err != nil || task == nil {
+				continue
+			}
+			if existing, bindErr := store.GetProactiveTaskBinding(ctx, task.ID); bindErr == nil && existing.State == behavior.TaskBindingCompleted {
+				continue
+			}
+			_ = store.BindProactiveTask(ctx, behavior.ProactiveTaskBinding{
+				TaskID:      task.ID,
+				ScopeID:     scopeID,
+				ProposalID:  prop.ProposalID,
+				SnapshotSeq: prop.SnapshotSeq,
+				State:       behavior.TaskBindingRunning,
+			}, now)
+		}
+	}
+
+	// 2. Stage recommendations for newly completed bound proactive tasks.
+	for _, task := range q.ListByState(autonomy.TaskDone) {
+		if task == nil || task.ID == "" {
+			continue
+		}
+		binding, err := store.GetProactiveTaskBinding(ctx, task.ID)
+		if err != nil || binding.ScopeID != scopeID {
+			continue
+		}
+		if binding.State == behavior.TaskBindingCompleted {
+			continue
+		}
+		safeTitle := sanitizeRecommendationText(task.Title, 80)
+		if safeTitle == "" {
+			safeTitle = "主动研究推荐"
+		}
+		rawResult := strings.TrimSpace(task.Result)
+		if rawResult == "" {
+			rawResult = task.Title
+		}
+		safeSummary := sanitizeRecommendationText(rawResult, 280)
+		if safeSummary == "" {
+			safeSummary = safeTitle
+		}
+
+		binding.State = behavior.TaskBindingCompleted
+		binding.ResultSummary = safeSummary
+		if err := store.BindProactiveTask(ctx, binding, now); err != nil {
+			continue
+		}
+		_, _ = store.StageRecommendation(ctx, behavior.Recommendation{
+			RecommendationID:   "rec-" + task.ID,
+			ScopeID:            scopeID,
+			TaskID:             task.ID,
+			SessionID:          strings.TrimSpace(task.SessionID),
+			ResultRef:          "task:" + task.ID,
+			SafeTitle:          safeTitle,
+			SafeSummary:        safeSummary,
+			EvaluatedIntentSeq: binding.SnapshotSeq,
+			GrantSource:        binding.GrantSource,
+			GrantDeviceID:      binding.GrantDeviceID,
+			GrantGeneration:    binding.GrantGeneration,
+		}, now)
+	}
+
+	// 3. Evaluate held/eligible recommendations through the three gates.
+	worthFn := func(_ context.Context, rec behavior.Recommendation) (bool, error) {
+		return strings.TrimSpace(rec.SafeTitle) != "" && strings.TrimSpace(rec.SafeSummary) != "", nil
+	}
+	activityFn := func(activity string) bool {
+		return activity != "dnd" && activity != "busy"
+	}
+	for _, state := range []string{behavior.RecStateHeld, behavior.RecStateEligible} {
+		recs, err := store.ListRecommendations(ctx, scopeID, state)
+		if err != nil {
+			continue
+		}
+		for _, rec := range recs {
+			_, _ = store.EvaluateRecommendation(ctx, scopeID, rec.RecommendationID, "idle", "v1", worthFn, activityFn, now)
+		}
+	}
+}
+
+func sanitizeRecommendationText(raw string, maxRunes int) string {
+	cleaned := strings.ReplaceAll(raw, "tool_output:", "")
+	cleaned = strings.ReplaceAll(cleaned, "raw_stdout:", "")
+	cleaned = strings.Join(strings.Fields(strings.TrimSpace(cleaned)), " ")
+	if maxRunes <= 0 {
+		return cleaned
+	}
+	runes := []rune(cleaned)
+	if len(runes) <= maxRunes {
+		return cleaned
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
 }
 
 func (s *Server) registerProactiveBehaviorRoutes(mux *http.ServeMux) {

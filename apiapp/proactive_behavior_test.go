@@ -10,6 +10,7 @@ import (
 	"time"
 
 	appboot "github.com/yurika0211/luckyagent-app/bootstrap"
+	"github.com/yurika0211/luckyagent-orchestrator/autonomy"
 	"github.com/yurika0211/luckyagent-runtime/config"
 	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
 )
@@ -170,5 +171,89 @@ func TestProactiveBehaviorIngressAndRecommendationEndpoints(t *testing.T) {
 	s.handleSessionByID(viewRec, viewReq)
 	if viewRec.Code != http.StatusOK {
 		t.Fatalf("viewed status = %d body=%s", viewRec.Code, viewRec.Body.String())
+	}
+}
+
+func TestReconcileProactiveTasksAndRecommendations(t *testing.T) {
+	now := time.Now().UTC()
+	store, err := behavior.Open(t.TempDir() + "/behavior.db")
+	if err != nil {
+		t.Fatalf("behavior.Open: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	if err := store.SetDeviceGrant(ctx, "default", "own_focus", "desk-1", 1, true, false, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("SetDeviceGrant: %v", err)
+	}
+	if _, err := store.InsertEvent(ctx, behavior.BehaviorEvent{
+		EventID:         "ev-auto-1",
+		DeviceID:        "desk-1",
+		Source:          "own_focus",
+		ScopeID:         "default",
+		GrantGeneration: 1,
+		Summary:         "focused",
+		ObservedAt:      now,
+		ReceivedAt:      now,
+		ExpiresAt:       now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("InsertEvent: %v", err)
+	}
+	batch, err := store.Seal(ctx, "default", 1, now)
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	if err := store.SetUpload(ctx, "default", true, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("SetUpload: %v", err)
+	}
+	published, err := store.Publish(ctx, behavior.Grant{
+		Generation:    1,
+		UploadEnabled: true,
+		Current:       func(string) (uint64, bool, error) { return 1, true, nil },
+	}, testBehaviorModel{now: now}, batch, now)
+	if err != nil || !published {
+		t.Fatalf("Publish: published=%v err=%v", published, err)
+	}
+	prop, ok, err := store.OpportunityAt(ctx, "default", 1, behavior.Intent{
+		Project:            "luckyagent",
+		Goal:               "proactive completion",
+		Question:           "Check proactive completion?",
+		AcceptanceCriteria: []string{"done"},
+	}, now)
+	if err != nil || !ok {
+		t.Fatalf("OpportunityAt: ok=%v err=%v", ok, err)
+	}
+
+	q := autonomy.NewTaskQueue(16)
+	// First pass: proposal is submitted and bound as running.
+	reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", now)
+
+	tasks := q.ListAll()
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 queued task, got %d", len(tasks))
+	}
+	task := tasks[0]
+	binding, err := store.GetProactiveTaskBinding(ctx, task.ID)
+	if err != nil || binding.ProposalID != prop.ProposalID || binding.State != behavior.TaskBindingRunning {
+		t.Fatalf("unexpected initial binding: %+v err=%v", binding, err)
+	}
+
+	// Simulate task completion with a marker that must be sanitized.
+	if err := q.Complete(task.ID, "tool_output: 完成了主动研究分析并生成了结论"); err != nil {
+		t.Fatalf("q.Complete: %v", err)
+	}
+
+	// Second pass: stages recommendation and evaluates gates -> eligible.
+	reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", now.Add(5*time.Second))
+
+	recs, err := store.ListRecommendations(ctx, "default", behavior.RecStateEligible)
+	if err != nil {
+		t.Fatalf("ListRecommendations: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 eligible recommendation, got %d", len(recs))
+	}
+	if recs[0].TaskID != task.ID || recs[0].SafeSummary != "完成了主动研究分析并生成了结论" {
+		t.Fatalf("unexpected staged recommendation: %+v", recs[0])
 	}
 }
