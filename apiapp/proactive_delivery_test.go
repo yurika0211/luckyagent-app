@@ -11,6 +11,7 @@ import (
 
 	"github.com/yurika0211/luckyagent-orchestrator/autonomy"
 	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
+	"github.com/yurika0211/luckyagent-runtime/proactive/behavior/winhost"
 	"github.com/yurika0211/luckyagent-runtime/provider"
 )
 
@@ -338,6 +339,85 @@ func TestOutOfAppFailedDeliveryNotConsumedAndNoExecutionEvidenceBlocked(t *testi
 			if item.TaskID == taskFailOp.ID {
 				t.Fatalf("expected 0 recommendations when all operations failed, got %+v", item)
 			}
+		}
+	}
+}
+
+func TestWindowsDesktopNotifierGrantClaimAckAndFailure(t *testing.T) {
+	ctx := context.Background()
+	store, err := behavior.Open(t.TempDir() + "/behavior.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	col, err := behavior.NewCollector(store, &behavior.Filter{}, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{
+		behaviorStore:     store,
+		behaviorCollector: col,
+		behaviorScopeID:   "win-user",
+	}
+
+	var calls int
+	winNotifier := &WindowsDesktopNotifier{
+		NotifyFunc: func(_ context.Context, title, body, appName string) (uint64, error) {
+			calls++
+			if title == "" || body == "" || appName != "LuckyAgent" {
+				t.Fatalf("unexpected notification args: title=%q body=%q app=%q", title, body, appName)
+			}
+			return 88, nil
+		},
+	}
+	srv.RegisterOutOfAppChannel(winNotifier)
+
+	// Not authorized yet -> Authorized must return false.
+	if winNotifier.Authorized(ctx, store, "win-user") {
+		t.Fatal("expected WindowsDesktopNotifier to stay unauthorized by default")
+	}
+
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	gen, _ := col.AuthorizeDevice(ctx, "win-user", behavior.SourceForegroundApp, "desktop", t0)
+	_, _ = col.AuthorizeDevice(ctx, "win-user", behavior.SourceKind(grantOutOfAppNotify), "desktop", t0)
+	_ = store.SetUpload(ctx, "win-user", true, t0.Format(time.RFC3339Nano))
+	_, _ = col.Record(ctx, behavior.Observation{
+		EventID: "e-win-1", DeviceID: "desktop", Source: behavior.SourceForegroundApp, AppID: "zed",
+		Summary: "Active app zed", ScopeID: "win-user", GrantGeneration: gen, ObservedAt: t0,
+	}, t0)
+	batch, _ := store.Seal(ctx, "win-user", 1, t0)
+	_, _ = store.Publish(ctx, behavior.Grant{Now: func() time.Time { return t0 }}, &stubSnapModel{snap: behavior.IntentSnapshot{
+		SnapshotID: "s-win-1", ObservedUntil: t0, ValidUntil: t0.Add(time.Hour),
+		Intents: []behavior.Intent{{Project: "p", Goal: "g", Question: "q", Confidence: 0.9}},
+	}}, batch, t0)
+
+	rec := behavior.Recommendation{
+		RecommendationID: "rec-win-1", ScopeID: "win-user", TaskID: "t-win-1", SessionID: "s-win-1", ResultRef: "r-win-1",
+		SafeTitle: "Windows 主动提醒", SafeSummary: "检测到 Windows 宿主与 WSL Runtime 联动已完成验证。",
+		EvaluatedIntentSeq: batch.Seq, PolicyVersion: "v1",
+		GrantSource: string(behavior.SourceForegroundApp), GrantDeviceID: "desktop", GrantGeneration: gen,
+	}
+	_, _ = store.StageRecommendation(ctx, rec, t0)
+	_, _ = store.EvaluateRecommendation(ctx, "win-user", rec.RecommendationID, "idle", "v1", defaultRecommendationWorthGate, func(a string) bool { return a == "idle" }, t0)
+
+	srv.deliverEligibleOutOfApp(ctx, store, "win-user", t0.Add(time.Minute))
+	if calls != 1 {
+		t.Fatalf("expected 1 Windows notification call, got %d", calls)
+	}
+	consumed, err := store.ListRecommendations(ctx, "win-user", behavior.RecStateConsumed)
+	if err != nil || len(consumed) != 1 || consumed[0].RecommendationID != rec.RecommendationID {
+		t.Fatalf("expected rec consumed via Claim/ACK, got %+v err=%v", consumed, err)
+	}
+	if len(srv.outOfAppDeliveryLogs) != 1 || srv.outOfAppDeliveryLogs[0].Status != "accepted_by_daemon" || srv.outOfAppDeliveryLogs[0].NotificationID != 88 {
+		t.Fatalf("unexpected delivery log: %+v", srv.outOfAppDeliveryLogs)
+	}
+
+	if winhost.IsWSL() {
+		autoSrv := &Server{}
+		channels := autoSrv.outOfAppChannelList()
+		if len(channels) != 1 || channels[0].Name() != "windows_desktop_notify" {
+			t.Fatalf("expected WindowsDesktopNotifier auto-selected on WSL, got %+v", channels)
 		}
 	}
 }

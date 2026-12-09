@@ -16,6 +16,7 @@ import (
 	"github.com/yurika0211/luckyagent-runtime/config"
 	"github.com/yurika0211/luckyagent-runtime/logger"
 	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
+	"github.com/yurika0211/luckyagent-runtime/proactive/behavior/winhost"
 	"github.com/yurika0211/luckyagent-runtime/provider"
 	"github.com/yurika0211/luckyagent-runtime/session"
 )
@@ -69,10 +70,7 @@ func (s *Server) initProactiveBehavior() {
 			return
 		}
 		collector, err = behavior.NewCollector(store, &behavior.Filter{
-			SensitiveApps: map[string]bool{
-				"keepassxc": true, "org.keepassxc.keepassxc": true,
-				"gnome-keyring": true, "1password": true, "bitwarden": true,
-			},
+			SensitiveApps: winhost.DefaultSensitiveApps(),
 		}, nil, 24*time.Hour)
 		if err != nil {
 			_ = store.Close()
@@ -95,11 +93,18 @@ func (s *Server) initProactiveBehavior() {
 	s.behaviorController = controller
 	s.behaviorScopeID = scopeID
 	s.behaviorStop = cancel
+	var statusProvider func() behavior.FocusProviderStatus
+	if controller != nil {
+		if cap := controller.LocalCapturer(); cap != nil {
+			statusProvider = cap.ProviderStatus
+		}
+	}
 	s.behaviorIngress = &behavior.Ingress{
-		Collector: collector,
-		Store:     store,
-		ScopeID:   scopeID,
-		Token:     token,
+		Collector:      collector,
+		Store:          store,
+		ScopeID:        scopeID,
+		Token:          token,
+		StatusProvider: statusProvider,
 	}
 
 	if controller != nil {
