@@ -27,6 +27,7 @@ import (
 	"github.com/yurika0211/luckyagent-runtime/logger"
 	"github.com/yurika0211/luckyagent-runtime/mcpclient"
 	"github.com/yurika0211/luckyagent-runtime/metrics"
+	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
 	"github.com/yurika0211/luckyagent-runtime/provider"
 	"github.com/yurika0211/luckyagent-runtime/session"
 	"github.com/yurika0211/luckyagent-runtime/telemetry"
@@ -102,6 +103,15 @@ type Server struct {
 
 	// QR pairing keys live only in this process. A restart drops them.
 	pairing *pairingStore
+
+	// Proactive behavior M0-M2 pipeline, store, ingress, and session ownership.
+	behaviorStore      *behavior.Store
+	behaviorCollector  *behavior.Collector
+	behaviorController *behavior.Controller
+	behaviorIngress    *behavior.Ingress
+	behaviorScopeID    string
+	behaviorStop       context.CancelFunc
+	sessionOwnership   *agent.SessionOwnershipRegistry
 }
 
 // ServerStats 服务器统计
@@ -271,6 +281,7 @@ func New(a *agent.Agent, cfg ServerConfig) *Server {
 		} else {
 			server.perfDiagnostics = store
 		}
+		server.initProactiveBehavior()
 	}
 	return server
 }
@@ -457,6 +468,7 @@ func (s *Server) Start() error {
 	})
 	mux.HandleFunc("/api/v1/mcp/servers", s.handleMCPServers)
 	mux.HandleFunc("/api/v1/diagnostics/perf", s.handlePerfDiagnostics)
+	s.registerProactiveBehaviorRoutes(mux)
 	s.registerPluginManagementRoutes(mux)
 
 	var handler http.Handler = mux
@@ -559,6 +571,9 @@ func (s *Server) Stop() error {
 			}
 			s.perfDiagnostics = nil
 		}
+		if err := s.closeProactiveBehavior(); err != nil && gatewayErr == nil {
+			gatewayErr = err
+		}
 		return gatewayErr
 	}
 
@@ -580,6 +595,9 @@ func (s *Server) Stop() error {
 			gatewayErr = err
 		}
 		s.perfDiagnostics = nil
+	}
+	if err := s.closeProactiveBehavior(); err != nil && gatewayErr == nil {
+		gatewayErr = err
 	}
 
 	s.mu.Lock()
@@ -1589,6 +1607,10 @@ func sessionStorageStatus(err error) int {
 }
 
 func (s *Server) handleSessionSubresource(w http.ResponseWriter, r *http.Request, sess *session.Session, parts []string) {
+	if len(parts) == 1 && parts[0] == "viewed" {
+		s.handleSessionViewed(w, r, sess)
+		return
+	}
 	if len(parts) == 1 && parts[0] == "resume" {
 		if r.Method != http.MethodPost {
 			s.sendError(w, "method not allowed", http.StatusMethodNotAllowed, "")
