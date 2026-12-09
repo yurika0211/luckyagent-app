@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -322,6 +323,9 @@ func reconcileProactiveTasksAndRecommendations(
 			}
 
 			existing, bindErr := store.GetProactiveTaskBinding(ctx, task.ID)
+			if bindErr != nil && !errors.Is(bindErr, sql.ErrNoRows) {
+				continue
+			}
 			if bindErr == nil && (existing.State == behavior.TaskBindingCompleted || existing.State == behavior.TaskBindingSuspended) {
 				continue
 			}
@@ -361,7 +365,17 @@ func reconcileProactiveTasksAndRecommendations(
 				continue
 			}
 			binding, err := store.GetProactiveTaskBinding(ctx, task.ID)
-			if err != nil || binding.ScopeID != scopeID || binding.State == behavior.TaskBindingCompleted {
+			if err != nil {
+				if task.IntentSeq > 0 {
+					if state == autonomy.TaskReady {
+						_ = q.SuspendProactive(task.ID, "proactive grant binding unavailable", task.IntentSeq)
+					} else {
+						_ = store.RequestProactivePause(ctx, task.ID, now)
+					}
+				}
+				continue
+			}
+			if binding.ScopeID != scopeID || binding.State == behavior.TaskBindingCompleted {
 				continue
 			}
 			canResume, _ := store.CanResumeSnapshot(ctx, scopeID, binding.SnapshotSeq, now)
@@ -428,7 +442,7 @@ func reconcileProactiveTasksAndRecommendations(
 		if isInvestigate {
 			completedOps := 0
 			for _, op := range task.Operations {
-				if op.State == "completed" {
+				if op.State == "completed" && !op.Failed {
 					completedOps++
 				}
 			}

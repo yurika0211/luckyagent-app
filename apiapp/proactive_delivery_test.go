@@ -312,4 +312,32 @@ func TestOutOfAppFailedDeliveryNotConsumedAndNoExecutionEvidenceBlocked(t *testi
 			}
 		}
 	}
+
+	// 3. TaskDone with only failed tool operations must NOT stage a recommendation.
+	taskFailOp, _, err := q.SubmitProactiveWithOptions("prop-failop", "failop inv", "[MODE: investigate — READ-ONLY] check", int64(batch.Seq), autonomy.ProactiveTaskOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.BindProactiveTask(ctx, behavior.ProactiveTaskBinding{
+		TaskID: taskFailOp.ID, ScopeID: "u2", ProposalID: "prop-failop", SnapshotSeq: batch.Seq,
+		GrantSource: string(behavior.SourceForegroundApp), GrantDeviceID: "desktop", GrantGeneration: gen,
+		State: behavior.TaskBindingRunning,
+	}, t0)
+	_, _ = q.ClaimTask(taskFailOp.ID, "w1")
+	if qt, ok := q.Get(taskFailOp.ID); ok {
+		qt.Operations = append(qt.Operations, autonomy.Operation{ID: "op-1", Name: "file_read", State: "completed", Failed: true})
+	}
+	_ = q.Complete(taskFailOp.ID, "summary despite failed op")
+	reconcileProactiveTasksAndRecommendations(ctx, store, q, "u2", t0.Add(3*time.Minute), proactiveReconcileOptions{
+		ActivityState: "idle",
+		WorthFn:       defaultRecommendationWorthGate,
+	})
+	for _, st := range []string{behavior.RecStateHeld, behavior.RecStateEligible, behavior.RecStateConsumed} {
+		list, _ := store.ListRecommendations(ctx, "u2", st)
+		for _, item := range list {
+			if item.TaskID == taskFailOp.ID {
+				t.Fatalf("expected 0 recommendations when all operations failed, got %+v", item)
+			}
+		}
+	}
 }
