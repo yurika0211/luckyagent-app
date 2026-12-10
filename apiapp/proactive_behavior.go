@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -235,6 +236,7 @@ func (s *Server) syncProposalsToQueue(ctx context.Context, store *behavior.Store
 				}
 			}
 			reconcileProactiveTasksAndRecommendations(ctx, store, q, scopeID, now, opts)
+			s.deliverEligibleOutOfApp(ctx, store, scopeID, now)
 		}
 	}
 }
@@ -285,6 +287,27 @@ func reconcileProactiveTasksAndRecommendations(
 			if opts.MaxActiveTime > 0 {
 				taskOpts.MaxActiveTime = opts.MaxActiveTime
 			}
+			expectedOutput := prop.ExpectedOutput
+			if prop.Mode == behavior.ActionInvestigate {
+				if taskOpts.MaxActiveTime == 0 || taskOpts.MaxActiveTime > 60*time.Second {
+					taskOpts.MaxActiveTime = 60 * time.Second
+				}
+				if taskOpts.MaxTokens > 0 {
+					capTokens := taskOpts.MaxTokens / 4
+					if capTokens > 24000 {
+						capTokens = 24000
+					}
+					if capTokens < 4000 {
+						capTokens = taskOpts.MaxTokens
+					}
+					if capTokens < taskOpts.MaxTokens {
+						taskOpts.MaxTokens = capTokens
+					}
+				} else {
+					taskOpts.MaxTokens = 24000
+				}
+				expectedOutput = "[MODE: investigate — READ-ONLY] Run at most 2-3 read-only tool calls (e.g. file_read, grep_search) to inspect the target path and verify the hypothesis, then immediately summarize concrete findings concisely. Do NOT loop directory listings.\n" + expectedOutput
+			}
 			if opts.TaskValidity > 0 {
 				taskOpts.ValidUntil = now.Add(opts.TaskValidity)
 			}
@@ -294,12 +317,15 @@ func reconcileProactiveTasksAndRecommendations(
 				}
 			}
 
-			task, _, err := q.SubmitProactiveWithOptions(prop.ProposalID, title, prop.ExpectedOutput, int64(prop.SnapshotSeq), taskOpts)
+			task, _, err := q.SubmitProactiveWithOptions(prop.ProposalID, title, expectedOutput, int64(prop.SnapshotSeq), taskOpts)
 			if err != nil || task == nil {
 				continue
 			}
 
 			existing, bindErr := store.GetProactiveTaskBinding(ctx, task.ID)
+			if bindErr != nil && !errors.Is(bindErr, sql.ErrNoRows) {
+				continue
+			}
 			if bindErr == nil && (existing.State == behavior.TaskBindingCompleted || existing.State == behavior.TaskBindingSuspended) {
 				continue
 			}
@@ -339,7 +365,17 @@ func reconcileProactiveTasksAndRecommendations(
 				continue
 			}
 			binding, err := store.GetProactiveTaskBinding(ctx, task.ID)
-			if err != nil || binding.ScopeID != scopeID || binding.State == behavior.TaskBindingCompleted {
+			if err != nil {
+				if task.IntentSeq > 0 {
+					if state == autonomy.TaskReady {
+						_ = q.SuspendProactive(task.ID, "proactive grant binding unavailable", task.IntentSeq)
+					} else {
+						_ = store.RequestProactivePause(ctx, task.ID, now)
+					}
+				}
+				continue
+			}
+			if binding.ScopeID != scopeID || binding.State == behavior.TaskBindingCompleted {
 				continue
 			}
 			canResume, _ := store.CanResumeSnapshot(ctx, scopeID, binding.SnapshotSeq, now)
@@ -398,6 +434,21 @@ func reconcileProactiveTasksAndRecommendations(
 		}
 		if binding.State == behavior.TaskBindingCompleted {
 			continue
+		}
+		// For investigate tasks, require real tool-execution evidence (completed
+		// operations + non-empty result + no error), never Token usage alone.
+		isInvestigate := strings.EqualFold(strings.TrimSpace(task.Metadata["proactive_mode"]), behavior.ActionInvestigate) ||
+			strings.HasPrefix(strings.TrimSpace(task.Description), "[MODE: investigate")
+		if isInvestigate {
+			completedOps := 0
+			for _, op := range task.Operations {
+				if op.State == "completed" && !op.Failed {
+					completedOps++
+				}
+			}
+			if completedOps == 0 || strings.TrimSpace(task.Result) == "" || strings.TrimSpace(task.Error) != "" {
+				continue
+			}
 		}
 		safeTitle := sanitizeRecommendationText(task.Title, 80)
 		if safeTitle == "" {
@@ -476,26 +527,26 @@ func (s *Server) productionRecommendationWorthGate() behavior.WorthSendingFunc {
 		if s == nil || s.agent == nil || s.agent.Provider() == nil {
 			return true, nil
 		}
-		evalCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		evalCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		resp, callErr := s.agent.Provider().Chat(evalCtx, []provider.Message{
 			{
 				Role:    "system",
-				Content: "Decide if this proactive recommendation summary is genuinely actionable and worth interrupting the user. Reply strictly YES or NO.",
+				Content: "Decide if this proactive recommendation answers a real user need or provides genuinely useful, actionable findings worth delivering. Reply strictly YES or NO.",
 			},
 			{
 				Role:    "user",
 				Content: "Title: " + rec.SafeTitle + "\nSummary: " + rec.SafeSummary,
 			},
 		})
-		if callErr != nil || resp == nil {
-			return true, nil
+		if callErr != nil {
+			return false, callErr
+		}
+		if resp == nil {
+			return false, errors.New("worth gate: empty provider response")
 		}
 		ans := strings.ToUpper(strings.TrimSpace(resp.Content))
-		if strings.HasPrefix(ans, "NO") {
-			return false, nil
-		}
-		return true, nil
+		return strings.HasPrefix(ans, "YES"), nil
 	}
 }
 
@@ -545,6 +596,8 @@ func (s *Server) registerProactiveBehaviorRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/proactive/recommendations/claim", s.handleProactiveRecommendationClaim)
 	mux.HandleFunc("/api/v1/proactive/recommendations/ack", s.handleProactiveRecommendationAck)
 	mux.HandleFunc("/api/v1/proactive/recommendations/reconcile", s.handleProactiveRecommendationReconcile)
+	mux.HandleFunc("/api/v1/proactive/delivery/grant", s.handleProactiveDeliveryGrant)
+	mux.HandleFunc("/api/v1/proactive/delivery/log", s.handleProactiveDeliveryLog)
 }
 
 func (s *Server) handleBehaviorIngress(w http.ResponseWriter, r *http.Request) {
