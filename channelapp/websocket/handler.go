@@ -1780,12 +1780,15 @@ func (h *AgentHandler) streamChatRunConcurrent(ctx context.Context, client *Clie
 			h.emit(client, client.SessionID, runID, msg)
 
 		case agent.ChatEventReasoningContent:
-			if currentRound == 0 {
-				currentRound = evt.Round
+			round := evt.Round
+			if round == 0 {
+				round = currentRound
+			} else if currentRound == 0 {
+				currentRound = round
 			}
 			msg, _ := NewMessage(TypeReasoning, client.SessionID, ReasoningData{
 				Content: evt.Content,
-				Round:   evt.Round,
+				Round:   round,
 				Stage:   "content",
 			})
 			msg.ParentID = parentID
