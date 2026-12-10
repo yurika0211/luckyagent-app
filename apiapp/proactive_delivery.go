@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
+	"github.com/yurika0211/luckyagent-runtime/proactive/behavior/winhost"
 )
 
 const (
@@ -59,7 +60,22 @@ func (s *Server) outOfAppChannelList() []ProactiveOutOfAppChannel {
 	channels := append([]ProactiveOutOfAppChannel(nil), s.outOfAppChannels...)
 	s.outOfAppMu.RUnlock()
 	if len(channels) == 0 {
-		channels = append(channels, &LinuxDesktopNotifier{})
+		if winhost.IsWSL() {
+			homeDir := ""
+			var notifier behavior.WindowsNotifier
+			if s.agent != nil && s.agent.Config() != nil {
+				homeDir = s.agent.Config().HomeDir()
+			}
+			if s.behaviorController != nil {
+				notifier = s.behaviorController.WindowsNotifier()
+			}
+			channels = append(channels, &WindowsDesktopNotifier{
+				Notifier: notifier,
+				HomeDir:  homeDir,
+			})
+		} else {
+			channels = append(channels, &LinuxDesktopNotifier{})
+		}
 	}
 	return channels
 }
@@ -102,6 +118,60 @@ func (n *LinuxDesktopNotifier) Deliver(ctx context.Context, rec behavior.Recomme
 	id, parseErr := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64)
 	if parseErr != nil || id == 0 {
 		return fmt.Errorf("notify-send did not return a valid notification id: %q", strings.TrimSpace(string(out)))
+	}
+	n.LastNotificationID = id
+	return nil
+}
+
+// WindowsDesktopNotifier delivers native Windows desktop notifications from a
+// WSL Runtime using the host lh-capture.exe session when out_of_app_notify is authorized.
+type WindowsDesktopNotifier struct {
+	Notifier           behavior.WindowsNotifier
+	HomeDir            string
+	NotifyFunc         func(ctx context.Context, title, body, appName string) (uint64, error)
+	LastNotificationID uint64
+}
+
+func (n *WindowsDesktopNotifier) Name() string     { return "windows_desktop_notify" }
+func (n *WindowsDesktopNotifier) DeviceID() string { return "desktop-win-notify" }
+
+func (n *WindowsDesktopNotifier) Authorized(ctx context.Context, store *behavior.Store, scopeID string) bool {
+	if store == nil {
+		return false
+	}
+	gen, auth, paused, err := store.DeviceGrantState(ctx, scopeID, grantOutOfAppNotify, "desktop")
+	if err != nil || !auth || paused || gen == 0 {
+		return false
+	}
+	if n.NotifyFunc != nil || n.Notifier != nil {
+		return true
+	}
+	if !winhost.IsWSL() {
+		return false
+	}
+	_, findErr := winhost.FindCaptureExe(n.HomeDir)
+	return findErr == nil
+}
+
+func (n *WindowsDesktopNotifier) Deliver(ctx context.Context, rec behavior.Recommendation) error {
+	var (
+		id  uint64
+		err error
+	)
+	if n.NotifyFunc != nil {
+		id, err = n.NotifyFunc(ctx, rec.SafeTitle, rec.SafeSummary, "LuckyAgent")
+	} else if n.Notifier != nil {
+		id, err = n.Notifier.Notify(ctx, rec.SafeTitle, rec.SafeSummary, "LuckyAgent")
+	} else {
+		p := behavior.NewWindowsHostFocusProvider(n.HomeDir)
+		defer p.Close()
+		id, err = p.Notify(ctx, rec.SafeTitle, rec.SafeSummary, "LuckyAgent")
+	}
+	if err != nil {
+		return err
+	}
+	if id == 0 {
+		return fmt.Errorf("windows desktop notify did not return a valid notification id")
 	}
 	n.LastNotificationID = id
 	return nil
@@ -172,8 +242,11 @@ func (s *Server) deliverEligibleOutOfApp(ctx context.Context, store *behavior.St
 				DeviceID:         ch.DeviceID(),
 				DeliveredAt:      now.UTC().Format(time.RFC3339Nano),
 			}
-			if ld, ok := ch.(*LinuxDesktopNotifier); ok {
-				entry.NotificationID = ld.LastNotificationID
+			switch notifier := ch.(type) {
+			case *LinuxDesktopNotifier:
+				entry.NotificationID = notifier.LastNotificationID
+			case *WindowsDesktopNotifier:
+				entry.NotificationID = notifier.LastNotificationID
 			}
 			if delErr == nil {
 				entry.Status = "accepted_by_daemon"
