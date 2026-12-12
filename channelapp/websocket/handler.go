@@ -293,6 +293,14 @@ func (h *AgentHandler) planTaskRelation(ctx context.Context, sessionID, next str
 			if !stopped {
 				continue
 			}
+			// startNext records every live run as false. Only a run that is no
+			// longer executing counts as cancelled input for the planner.
+			if _, live := runner.activeRuns[id]; live {
+				continue
+			}
+			if runner.active != nil && runner.active.id == id {
+				continue
+			}
 			cancelled[id] = true
 			active = append(active, id)
 			for _, run := range append(append([]*queuedRun{}, runner.queue...), runner.active) {
@@ -782,6 +790,12 @@ func (h *AgentHandler) handleCancel(client *Client, msg *Message) {
 		if client != nil {
 			client.TrySend(errMsg)
 		}
+		return
+	}
+	// A run id targets that run only. Frames without one keep the session-wide
+	// stop so older clients that omit the field still cancel in-flight work.
+	if msg != nil && strings.TrimSpace(msg.RunID) != "" {
+		h.cancelRun(client, sessionID, strings.TrimSpace(msg.RunID), msg.ID)
 		return
 	}
 	cancelled := h.cancelSession(sessionID)
@@ -2278,6 +2292,76 @@ func appendUniqueAttachments(attachments []gateway.Attachment, candidates ...gat
 // CancelSession 取消指定 session 的进行中请求
 func (h *AgentHandler) CancelSession(sessionID string) {
 	h.cancelSession(sessionID)
+}
+
+// cancelRun stops one accepted run and leaves every other run in the session
+// running. A missing run still gets a cancelled status so the caller can tell
+// the frame was applied to that id.
+func (h *AgentHandler) cancelRun(client *Client, sessionID, runID, parentID string) {
+	h.mu.Lock()
+	runner := h.runners[sessionID]
+	var target *queuedRun
+	var queued bool
+	var cancel context.CancelFunc
+	if runner != nil {
+		ensureRunnerMaps(runner)
+		if active := runner.activeRuns[runID]; active != nil {
+			target = active
+			cancel = runner.cancels[runID]
+			runner.cancelledRuns[runID] = true
+		} else if runner.active != nil && runner.active.id == runID {
+			target = runner.active
+			cancel = runner.cancel
+			runner.cancelledRuns[runID] = true
+		} else {
+			kept := runner.queue[:0]
+			for _, queuedRun := range runner.queue {
+				if queuedRun != nil && queuedRun.id == runID && target == nil {
+					target = queuedRun
+					queued = true
+					continue
+				}
+				kept = append(kept, queuedRun)
+			}
+			runner.queue = kept
+		}
+	}
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if target == nil {
+		status, _ := NewMessage(TypeStatus, sessionID, StatusData{State: "cancelled", Message: "cancelled"})
+		status.ParentID = parentID
+		status.RunID = runID
+		h.emit(client, sessionID, runID, status)
+		logger.Info("run cancel missed", "session", sessionID, "run_id", runID)
+		return
+	}
+	if queued {
+		if err := h.store.UpdateRun(sessionID, target.id, func(record *persistedRun) {
+			record.State = "cancelled"
+			record.Message = heldRunPrefix + strings.TrimPrefix(record.Message, heldRunPrefix)
+		}); err != nil {
+			h.failPersistence(target.client, sessionID, target.id, target.parentID, err)
+		}
+	}
+	if queued {
+		// finishRun only retires a started run. A queued target never entered
+		// activeRuns, so record the stop here for dependency planning.
+		h.mu.Lock()
+		if h.cancelledWork == nil {
+			h.cancelledWork = map[string][]string{}
+		}
+		h.cancelledWork[sessionID] = append(h.cancelledWork[sessionID], target.id, strings.TrimSpace(target.data.Message))
+		h.mu.Unlock()
+		h.emit(client, sessionID, target.id, terminalStatus(sessionID, target.parentID, target.id, "cancelled"))
+	}
+	status, _ := NewMessage(TypeStatus, sessionID, StatusData{State: "cancelled", Message: "cancelled"})
+	status.ParentID = target.parentID
+	status.RunID = target.id
+	h.emit(client, sessionID, target.id, status)
+	logger.Info("run cancelled", "session", sessionID, "run_id", runID)
 }
 
 func (h *AgentHandler) cancelSession(sessionID string) []*queuedRun {

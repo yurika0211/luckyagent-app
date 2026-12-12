@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/yurika0211/lucky-agent/agent"
+	"github.com/yurika0211/luckyagent-runtime/provider"
 	"github.com/yurika0211/luckyagent-runtime/session"
 	"github.com/yurika0211/luckyagent-runtime/tool"
 )
@@ -183,6 +184,200 @@ func TestRetryReplayDoesNotRegressCompletedRunToRunning(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestReplayAcceptedRunReplaysDurableAssistantAndAcceptedStatus(t *testing.T) {
+	mgr, err := session.NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := mgr.Ensure("durable")
+	created := time.Now().UTC().Truncate(time.Second)
+	if err := sess.AddProviderMessageWithError(provider.Message{
+		Role: "assistant", Content: "stored answer", CreatedAt: &created, RunID: "done-run",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := NewAgentHandler(&stubAgentRuntime{sessions: mgr, tools: tool.NewRegistry()})
+	h.store = newRunStore(t.TempDir())
+	now := time.Now().UTC()
+	done := persistedRun{ID: "done-run", SessionID: "durable", ParentID: "done-parent", Message: "ask", State: "completed", CreatedAt: now, UpdatedAt: now}
+	running := persistedRun{ID: "live-run", SessionID: "durable", ParentID: "live-parent", Message: "still going", State: "running", CreatedAt: now, UpdatedAt: now}
+	for _, run := range []persistedRun{done, running} {
+		if _, _, err := h.store.CreateRun(run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The journal has no stream_end. The assistant row is the only durable result.
+	client := &Client{SessionID: "durable", Send: make(chan *Message, 8)}
+	h.replayAcceptedRun(client, done)
+	var sawResult bool
+	for len(client.Send) > 0 {
+		msg := <-client.Send
+		if msg.Type != TypeStreamEnd {
+			continue
+		}
+		var data StreamEndData
+		if err := msg.ParseData(&data); err != nil {
+			t.Fatal(err)
+		}
+		if data.FullResponse != "stored answer" || msg.RunID != done.ID || msg.ParentID != done.ParentID || msg.EventID == "" {
+			t.Fatalf("assistant replay = %#v data=%#v", msg, data)
+		}
+		sawResult = true
+	}
+	if !sawResult {
+		t.Fatal("completed run replay omitted the durable assistant result")
+	}
+	events, err := h.store.ReplayWithError("durable", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted bool
+	for _, event := range events {
+		if event.RunID == done.ID && event.Type == TypeStreamEnd && event.EventID != "" {
+			persisted = true
+		}
+	}
+	if !persisted {
+		t.Fatal("assistant result was sent without a replayable event id")
+	}
+
+	client = &Client{SessionID: "durable", Send: make(chan *Message, 8)}
+	h.replayAcceptedRun(client, running)
+	var accepted *Message
+	for len(client.Send) > 0 {
+		msg := <-client.Send
+		if msg.Type != TypeStatus {
+			continue
+		}
+		var data StatusData
+		_ = msg.ParseData(&data)
+		if data.Message == "request already accepted" {
+			accepted = msg
+		}
+	}
+	if accepted == nil || accepted.RunID != running.ID || accepted.ParentID != running.ParentID || accepted.EventID == "" {
+		t.Fatalf("accepted status = %#v", accepted)
+	}
+	events, err = h.store.ReplayForReconnectWithError("durable", accepted.EventID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("cursor %s still replayed %#v", accepted.EventID, events[0])
+	}
+	// A cursor before the accepted frame must deliver that same event id again.
+	events, err = h.store.ReplayForReconnectWithError("durable", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replayedAccepted bool
+	for _, event := range events {
+		if event.EventID == accepted.EventID && event.RunID == running.ID {
+			replayedAccepted = true
+		}
+	}
+	if !replayedAccepted {
+		t.Fatal("accepted status was not stored for a later reconnect")
+	}
+}
+
+func TestCancelRunIDLeavesOtherRuns(t *testing.T) {
+	mgr, err := session.NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseA := make(chan struct{})
+	releaseB := make(chan struct{})
+	started := make(chan string, 4)
+	runtime := &planningRuntime{
+		stubAgentRuntime: stubAgentRuntime{
+			sessions: mgr,
+			tools:    tool.NewRegistry(),
+			chatInputFn: func(ctx context.Context, _ string, input agent.UserTurnInput) (string, error) {
+				started <- input.RoutingText
+				release := releaseA
+				if input.RoutingText == "task B" {
+					release = releaseB
+				}
+				select {
+				case <-release:
+					return input.RoutingText + " done", nil
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			},
+		},
+		plan: agent.TaskRelationPlan{Parallel: true},
+	}
+	h := NewAgentHandler(runtime)
+	h.store = newRunStore(t.TempDir())
+	client := &Client{SessionID: "overlap", Send: make(chan *Message, 32)}
+	h.HandleMessage(client, &Message{Type: TypeChat, ID: "run-a", Data: mustChatData(ChatData{Message: "task A"})})
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("task A did not start")
+	}
+	h.HandleMessage(client, &Message{Type: TypeChat, ID: "run-b", Data: mustChatData(ChatData{Message: "task B"})})
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if time.Now().After(deadline) {
+			t.Fatal("task B did not start")
+		}
+		seen := map[string]bool{}
+	drain:
+		for {
+			select {
+			case text := <-started:
+				seen[text] = true
+			default:
+				break drain
+			}
+		}
+		if seen["task B"] {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.HandleMessage(client, &Message{Type: TypeCancel, ID: "stop-a", RunID: "run-a"})
+	if !waitRunState(h, client.SessionID, "run-a", "cancelled", 2*time.Second) {
+		t.Fatal("cancelling run A did not finish it")
+	}
+	runB, ok, err := h.store.GetRun(client.SessionID, "run-b")
+	if err != nil || !ok || runB.State == "cancelled" {
+		t.Fatalf("run B changed by run A cancel: ok=%t state=%q err=%v", ok, runB.State, err)
+	}
+	close(releaseB)
+	if !waitRunState(h, client.SessionID, "run-b", "completed", 2*time.Second) {
+		runB, _, _ = h.store.GetRun(client.SessionID, "run-b")
+		t.Fatalf("run B did not finish after run A was cancelled: %#v", runB)
+	}
+	close(releaseA)
+
+	h.HandleMessage(client, &Message{Type: TypeChat, ID: "run-c", Data: mustChatData(ChatData{Message: "task C"})})
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("task C did not start")
+	}
+	h.HandleMessage(client, &Message{Type: TypeCancel, ID: "stop-session"})
+	if !waitRunState(h, client.SessionID, "run-c", "cancelled", 2*time.Second) {
+		t.Fatal("cancel without run_id did not cancel the session run")
+	}
+}
+
+func waitRunState(h *AgentHandler, sessionID, runID, state string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		run, ok, err := h.store.GetRun(sessionID, runID)
+		if err == nil && ok && run.State == state {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
 }
 
 func TestStreamWithoutDoneOrErrorCauseFailsTheRun(t *testing.T) {

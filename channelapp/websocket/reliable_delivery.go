@@ -2,7 +2,10 @@ package websocket
 
 import (
 	"context"
+	"strings"
 	"time"
+
+	"github.com/yurika0211/luckyagent-runtime/provider"
 )
 
 // Multiple reconnect requests for a client share one replay without retaining
@@ -81,8 +84,10 @@ func (h *AgentHandler) replayAcceptedRun(client *Client, run persistedRun) {
 			delivered[event.ID] = true
 		}
 	}
-	if terminal {
-		return
+	if !terminal {
+		if !h.replayDurableAssistant(ctx, client, run, delivered) {
+			return
+		}
 	}
 	if current, ok, err := h.store.GetRun(client.SessionID, run.ID); err == nil && ok {
 		run = current
@@ -90,10 +95,104 @@ func (h *AgentHandler) replayAcceptedRun(client *Client, run persistedRun) {
 		h.sendChatError(client, run.ParentID, "RECOVERY_FAILED", "could not load durable run state")
 		return
 	}
+	if terminal {
+		return
+	}
+	events, err = h.store.ReplayWithError(client.SessionID, "")
+	if err != nil {
+		h.sendChatError(client, run.ParentID, "RECOVERY_FAILED", "could not load durable session events")
+		return
+	}
+	for _, event := range events {
+		if event.RunID != run.ID {
+			continue
+		}
+		if event.Type == TypeStreamEnd || event.Type == TypeError {
+			terminal = true
+			break
+		}
+	}
+	if terminal {
+		return
+	}
 	status, _ := NewMessage(TypeStatus, client.SessionID, StatusData{State: run.State, Message: "request already accepted"})
-	status = withReplay(status)
-	status.ID, status.EventID, status.RunID, status.ParentID = "", "", run.ID, run.ParentID
-	if err := client.SendReliable(ctx, status); err != nil {
+	status.RunID = run.ID
+	status.ParentID = run.ParentID
+	// Persist before send so a later reconnect can resume from this event_id.
+	// Clearing the ids would make the frame undeliverable on the next replay.
+	if err := h.store.AppendEvent(client.SessionID, run.ID, status); err != nil {
+		h.sendChatError(client, run.ParentID, "RECOVERY_FAILED", "could not persist accepted-run status")
+		return
+	}
+	if err := client.SendReliable(ctx, withReplay(status)); err != nil {
 		client.Close()
+	}
+	if status.EventID != "" {
+		delivered[status.EventID] = true
+	} else if status.ID != "" {
+		delivered[status.ID] = true
+	}
+}
+
+// replayDurableAssistant sends the assistant result already stored on the
+// session when this run finished without a stream_end or error in the journal.
+// It does not invent a result that was never written.
+func (h *AgentHandler) replayDurableAssistant(ctx context.Context, client *Client, run persistedRun, delivered map[string]bool) bool {
+	if !runTerminal(run.State) || h.agent == nil || h.agent.Sessions() == nil {
+		return true
+	}
+	sess, ok := h.agent.Sessions().Get(client.SessionID)
+	if !ok || sess == nil {
+		return true
+	}
+	messages, err := sess.GetMessagesWithError()
+	if err != nil {
+		h.sendChatError(client, run.ParentID, "RECOVERY_FAILED", "could not load durable assistant result")
+		return false
+	}
+	var assistant *provider.Message
+	for i := len(messages) - 1; i >= 0; i-- {
+		msg := messages[i]
+		if msg.Role != "assistant" || strings.TrimSpace(msg.Content) == "" {
+			continue
+		}
+		if msg.RunID != "" && msg.RunID != run.ID {
+			continue
+		}
+		assistant = &messages[i]
+		break
+	}
+	if assistant == nil {
+		return true
+	}
+	end, _ := NewMessage(TypeStreamEnd, client.SessionID, StreamEndData{
+		FullResponse: assistant.Content,
+		CreatedAt:    assistant.CreatedAt,
+		Usage:        provider.ToTurnTokenUsage(assistant.Usage),
+	})
+	end.RunID = run.ID
+	end.ParentID = run.ParentID
+	if err := h.store.AppendEvent(client.SessionID, run.ID, end); err != nil {
+		h.sendChatError(client, run.ParentID, "RECOVERY_FAILED", "could not persist assistant result")
+		return false
+	}
+	if err := client.SendReliable(ctx, end); err != nil {
+		client.Close()
+		return false
+	}
+	if end.EventID != "" {
+		delivered[end.EventID] = true
+	} else if end.ID != "" {
+		delivered[end.ID] = true
+	}
+	return true
+}
+
+func runTerminal(state string) bool {
+	switch state {
+	case "completed", "cancelled", "error", "interrupted":
+		return true
+	default:
+		return false
 	}
 }
