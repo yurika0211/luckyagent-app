@@ -978,7 +978,7 @@ func (h *AgentHandler) handleChat(client *Client, msg *Message) {
 	}
 	stored, created, err := h.store.CreateRun(persisted)
 	if err != nil {
-		logger.Error("persist websocket run failed", "session", client.SessionID, "error", err)
+		logger.Error("persist websocket run failed", "op", "create", "session", client.SessionID, "run_id", run.id, "path", persistencePath(err), "error", err)
 		code := "PERSIST_FAILED"
 		if errors.Is(err, errRunConflict) {
 			code = "REQUEST_CONFLICT"
@@ -1376,6 +1376,22 @@ func (h *AgentHandler) runPersistenceError(sessionID, runID string) error {
 	return nil
 }
 
+func persistencePath(err error) string {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return pathErr.Path
+	}
+	return ""
+}
+
+func persistenceFailureMessage(err error) string {
+	detail := strings.TrimSpace(err.Error())
+	if detail == "" {
+		return "run persistence failed; execution stopped"
+	}
+	return "run persistence failed; execution stopped: " + detail
+}
+
 func (h *AgentHandler) failPersistence(client *Client, sessionID, runID, parentID string, err error) {
 	h.mu.Lock()
 	var cancel context.CancelFunc
@@ -1396,13 +1412,13 @@ func (h *AgentHandler) failPersistence(client *Client, sessionID, runID, parentI
 	}
 	sink := h.eventSink
 	h.mu.Unlock()
-	logger.Error("persist websocket run failed", "session", sessionID, "run_id", runID, "error", err)
+	logger.Error("persist websocket run failed", "op", "update", "session", sessionID, "run_id", runID, "path", persistencePath(err), "error", err)
 	if cancel != nil {
 		cancel()
 	}
 	// This notification cannot use emit: the same failing store must not hide
 	// the error or recursively try to persist it. It has no durable replay cursor.
-	msg, _ := NewMessage(TypeError, sessionID, ErrorData{Code: "PERSIST_FAILED", Message: "run persistence failed; execution stopped"})
+	msg, _ := NewMessage(TypeError, sessionID, ErrorData{Code: "PERSIST_FAILED", Message: persistenceFailureMessage(err)})
 	msg.RunID, msg.ParentID = runID, parentID
 	msg.ID, msg.EventID = "", ""
 	// The terminal frame is best-effort and not replayable. emit would write

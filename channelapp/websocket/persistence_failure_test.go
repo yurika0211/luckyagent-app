@@ -259,6 +259,9 @@ func assertPersistenceFailure(t *testing.T, msg *Message, runID string) {
 	if err := msg.ParseData(&data); err != nil || data.Code != "PERSIST_FAILED" {
 		t.Fatalf("error data=%#v err=%v", data, err)
 	}
+	if !strings.Contains(data.Message, "run persistence failed; execution stopped: ") {
+		t.Fatalf("persistence failure hid the cause: %q", data.Message)
+	}
 	if msg.EventID != "" || msg.ID != "" {
 		t.Fatal("unpersisted notification exposed a replay cursor")
 	}
