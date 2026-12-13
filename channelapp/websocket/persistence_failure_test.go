@@ -3,11 +3,13 @@ package websocket
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -259,9 +261,10 @@ func assertPersistenceFailure(t *testing.T, msg *Message, runID string) {
 	if err := msg.ParseData(&data); err != nil || data.Code != "PERSIST_FAILED" {
 		t.Fatalf("error data=%#v err=%v", data, err)
 	}
-	if !strings.Contains(data.Message, "run persistence failed; execution stopped: ") {
-		t.Fatalf("persistence failure hid the cause: %q", data.Message)
+	if !strings.HasPrefix(data.Message, "run persistence failed") {
+		t.Fatalf("persistence failure message = %q", data.Message)
 	}
+	assertNoStorageDetail(t, data.Message)
 	if msg.EventID != "" || msg.ID != "" {
 		t.Fatal("unpersisted notification exposed a replay cursor")
 	}
@@ -276,4 +279,89 @@ func assertTerminalStatus(t *testing.T, msg *Message, runID, state string) {
 	if msg.EventID != "" || msg.ID != "" {
 		t.Fatal("terminal status sent after a store failure exposed a replay cursor")
 	}
+}
+
+// A remote client must not learn the host's directory layout or file names.
+func assertNoStorageDetail(t *testing.T, text string) {
+	t.Helper()
+	if strings.ContainsAny(text, `/\`) || strings.Contains(text, ".json") || strings.Contains(text, "directory") {
+		t.Fatalf("client message leaks storage detail: %q", text)
+	}
+}
+
+func TestPersistenceFailureMessageGivesCategoryNotDetail(t *testing.T) {
+	path := "/home/alice/.luckyagent/ws/0123abcd.jsonl"
+	for _, test := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"disk full", &os.PathError{Op: "open", Path: path, Err: syscall.ENOSPC}, "disk full"},
+		{"permission", &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}, "permission denied"},
+		{"other", &os.PathError{Op: "open", Path: path, Err: syscall.EIO}, "storage error"},
+		{"no path", errors.New("load websocket snapshot /home/alice/x.json: unexpected end of JSON input"), "storage error"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := persistenceFailureMessage(test.err)
+			if !strings.Contains(got, test.want) || strings.Contains(got, "alice") || strings.Contains(got, "home") {
+				t.Fatalf("message = %q, want category %q without path", got, test.want)
+			}
+			assertNoStorageDetail(t, got)
+		})
+	}
+}
+
+func TestChatPersistenceFailureDoesNotLeakStoragePathToClient(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "not-a-directory")
+	if err := os.WriteFile(root, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := NewAgentHandler(&stubAgentRuntime{tools: tool.NewRegistry()})
+	h.store = newRunStore(root)
+	client := &Client{SessionID: "persist", Send: make(chan *Message, 8)}
+	h.HandleMessage(client, &Message{Type: TypeChat, ID: "request", Data: mustChatData(ChatData{Message: "write"})})
+	msg := <-client.Send
+	var data ErrorData
+	if err := msg.ParseData(&data); err != nil || data.Code != "PERSIST_FAILED" || msg.ParentID != "request" {
+		t.Fatalf("error=%#v parent=%q err=%v", data, msg.ParentID, err)
+	}
+	if strings.Contains(data.Message, base) {
+		t.Fatalf("client received the session directory: %q", data.Message)
+	}
+	assertNoStorageDetail(t, data.Message)
+}
+
+func TestChatRunConflictDoesNotEchoStoreError(t *testing.T) {
+	h := NewAgentHandler(&stubAgentRuntime{tools: tool.NewRegistry()})
+	now := time.Now().UTC()
+	if _, _, err := h.store.CreateRun(persistedRun{ID: "request", SessionID: "persist", Message: "first", State: "completed", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{SessionID: "persist", Send: make(chan *Message, 8)}
+	h.HandleMessage(client, &Message{Type: TypeChat, ID: "request", Data: mustChatData(ChatData{Message: "different"})})
+	msg := <-client.Send
+	var data ErrorData
+	if err := msg.ParseData(&data); err != nil || data.Code != "REQUEST_CONFLICT" {
+		t.Fatalf("error=%#v err=%v", data, err)
+	}
+	if strings.Contains(data.Message, "session") && strings.Contains(data.Message, `"`) {
+		t.Fatalf("conflict message echoes the store error: %q", data.Message)
+	}
+}
+
+func TestSessionHistoryErrorDoesNotLeakStoragePathToClient(t *testing.T) {
+	h := NewAgentHandler(&stubAgentRuntime{tools: tool.NewRegistry()})
+	client := &Client{SessionID: "history", Send: make(chan *Message, 8)}
+	cause := &os.PathError{Op: "open", Path: "/home/alice/.luckyagent/sessions/history.json", Err: syscall.EACCES}
+	h.sendSessionHistoryError(client, "run", "run", cause)
+	msg := <-client.Send
+	var data ErrorData
+	if err := msg.ParseData(&data); err != nil || data.Code != "SESSION_HISTORY_FAILED" {
+		t.Fatalf("error=%#v err=%v", data, err)
+	}
+	if !strings.HasPrefix(data.Message, "load session history failed") || strings.Contains(data.Message, "alice") {
+		t.Fatalf("message = %q", data.Message)
+	}
+	assertNoStorageDetail(t, data.Message)
 }

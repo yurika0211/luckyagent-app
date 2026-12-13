@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/yurika0211/lucky-agent/agent"
@@ -979,11 +980,12 @@ func (h *AgentHandler) handleChat(client *Client, msg *Message) {
 	stored, created, err := h.store.CreateRun(persisted)
 	if err != nil {
 		logger.Error("persist websocket run failed", "op", "create", "session", client.SessionID, "run_id", run.id, "path", persistencePath(err), "error", err)
-		code := "PERSIST_FAILED"
+		// The store error carries the host's file paths; only the log keeps it.
 		if errors.Is(err, errRunConflict) {
-			code = "REQUEST_CONFLICT"
+			h.sendChatError(client, run.parentID, "REQUEST_CONFLICT", "run id already used with different input")
+			return
 		}
-		h.sendChatError(client, run.parentID, code, err.Error())
+		h.sendChatError(client, run.parentID, "PERSIST_FAILED", persistenceFailureMessage(err))
 		return
 	}
 	if !created {
@@ -1384,12 +1386,21 @@ func persistencePath(err error) string {
 	return ""
 }
 
-func persistenceFailureMessage(err error) string {
-	detail := strings.TrimSpace(err.Error())
-	if detail == "" {
-		return "run persistence failed; execution stopped"
+// storageErrorCategory names a storage failure without exposing its path or
+// text. The full error belongs in the server log, never in a client frame.
+func storageErrorCategory(err error) string {
+	switch {
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		return "disk full"
+	case errors.Is(err, os.ErrPermission):
+		return "permission denied"
+	default:
+		return "storage error"
 	}
-	return "run persistence failed; execution stopped: " + detail
+}
+
+func persistenceFailureMessage(err error) string {
+	return "run persistence failed (" + storageErrorCategory(err) + "); execution stopped"
 }
 
 func (h *AgentHandler) failPersistence(client *Client, sessionID, runID, parentID string, err error) {
@@ -2507,11 +2518,12 @@ func (h *AgentHandler) boundRunSession(sessionID, runID string) *session.Session
 }
 
 func (h *AgentHandler) sendSessionHistoryError(client *Client, runID, parentID string, err error) {
-	code := "SESSION_HISTORY_FAILED"
+	code, category := "SESSION_HISTORY_FAILED", storageErrorCategory(err)
 	if errors.Is(err, session.ErrSessionDeleted) {
-		code = "SESSION_DELETED"
+		code, category = "SESSION_DELETED", "session deleted"
 	}
-	msg, _ := NewMessage(TypeError, client.SessionID, ErrorData{Code: code, Message: "load session history failed: " + err.Error()})
+	logger.Error("load session history failed", "session", client.SessionID, "run_id", runID, "error", err)
+	msg, _ := NewMessage(TypeError, client.SessionID, ErrorData{Code: code, Message: "load session history failed (" + category + ")"})
 	msg.ParentID = parentID
 	h.emit(client, client.SessionID, runID, msg)
 	h.emit(client, client.SessionID, runID, terminalStatus(client.SessionID, parentID, runID, "error"))
