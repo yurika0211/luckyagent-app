@@ -47,6 +47,25 @@ failure takes precedence over cancellation in the final run state. This also
 prevents startup metadata scans from executing a run whose full history fails
 validation when loaded lazily.
 
+Retrying an accepted request replays that run's journal. If the run is already
+finished but the journal holds no terminal frame (a `stream_end` or `error`, or
+a `cancelled` status for a cancelled run), the retry stores one terminal frame
+and sends it. A `completed` run is answered only from an assistant message the
+session stored tagged with that run's id. Assistant messages without a run id
+are never used, since they cannot be attributed to a run and may belong to an
+earlier turn. Without a tagged answer the frame reports the recorded state:
+`cancelled` status for a cancelled run, `RUN_FAILED` for a failed one,
+`RUN_INTERRUPTED` for an interrupted one, and `RESULT_UNAVAILABLE` for a
+completed run whose result was never recorded. A run that is still queued or
+running gets one stored "request already accepted" status.
+
+These frames have fixed event IDs derived from the run (`replay-terminal-<run>`
+and `replay-accepted-<run>`). Retries are serialized per run, so concurrent or
+repeated retries, and later reconnects, deliver the same frame with the same
+`event_id` rather than a new copy. Replay is isolated by session ID and run ID.
+A `cancel` frame carrying `run_id` for a run that has already finished is
+ignored and does not broadcast `cancelled`.
+
 Reconnect uses the last event actually received, not the last event attempted
 by the server. The handler serializes replay per connection and uses bounded,
 cancellable reliable sends. It buffers live events during the snapshot and

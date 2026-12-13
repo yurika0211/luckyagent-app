@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -427,5 +429,199 @@ func TestStreamWithoutDoneOrErrorCauseFailsTheRun(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func drainFrames(client *Client) []*Message {
+	var out []*Message
+	for len(client.Send) > 0 {
+		out = append(out, <-client.Send)
+	}
+	return out
+}
+
+func journalOfType(t *testing.T, h *AgentHandler, sessionID, runID string, typ MessageType) []*Message {
+	t.Helper()
+	events, err := h.store.ReplayWithError(sessionID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []*Message
+	for _, event := range events {
+		if event.RunID == runID && event.Type == typ {
+			out = append(out, event)
+		}
+	}
+	return out
+}
+
+// Production assistant rows carry no run id. A retry of a run that produced no
+// answer must never be handed the previous run's answer.
+func TestReplayAcceptedRunNeverUsesUntaggedAssistantOfAnotherRun(t *testing.T) {
+	for _, tc := range []struct {
+		state      string
+		wantType   MessageType
+		wantStatus string
+		wantCode   string
+	}{
+		{state: "cancelled", wantType: TypeStatus, wantStatus: "cancelled"},
+		{state: "error", wantType: TypeError, wantCode: "RUN_FAILED"},
+		{state: "interrupted", wantType: TypeError, wantCode: "RUN_INTERRUPTED"},
+		{state: "completed", wantType: TypeError, wantCode: "RESULT_UNAVAILABLE"},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			mgr, err := session.NewManager(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			sess := mgr.Ensure("leak")
+			// run-a's answer, stored the way production stores it: no RunID.
+			if err := sess.AddProviderMessageWithError(provider.Message{Role: "assistant", Content: "run-a answer"}); err != nil {
+				t.Fatal(err)
+			}
+			h := NewAgentHandler(&stubAgentRuntime{sessions: mgr, tools: tool.NewRegistry()})
+			h.store = newRunStore(t.TempDir())
+			now := time.Now().UTC()
+			runB := persistedRun{ID: "run-b", SessionID: "leak", ParentID: "parent-b", Message: "task B", State: tc.state, CreatedAt: now, UpdatedAt: now}
+			if _, _, err := h.store.CreateRun(runB); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 3; i++ {
+				client := &Client{SessionID: "leak", Send: make(chan *Message, 16)}
+				h.replayAcceptedRun(client, runB)
+				var terminal *Message
+				for _, msg := range drainFrames(client) {
+					if msg.Type == TypeStreamEnd || strings.Contains(string(msg.Data), "run-a answer") {
+						t.Fatalf("retry %d leaked run-a's answer: %s", i, msg.Data)
+					}
+					if msg.Type == tc.wantType && msg.RunID == "run-b" {
+						terminal = msg
+					}
+				}
+				if terminal == nil {
+					t.Fatalf("retry %d: no %s frame for the %s run", i, tc.wantType, tc.state)
+				}
+				if tc.wantType == TypeStatus && statusState(terminal) != tc.wantStatus {
+					t.Fatalf("status = %s", terminal.Data)
+				}
+				if tc.wantType == TypeError {
+					var data ErrorData
+					_ = terminal.ParseData(&data)
+					if data.Code != tc.wantCode {
+						t.Fatalf("error code = %q, want %q", data.Code, tc.wantCode)
+					}
+				}
+			}
+			if got := journalOfType(t, h, "leak", "run-b", TypeStreamEnd); len(got) != 0 {
+				t.Fatalf("persisted %d stream_end events for run-b", len(got))
+			}
+			if got := journalOfType(t, h, "leak", "run-b", tc.wantType); len(got) != 1 {
+				t.Fatalf("journal holds %d %s frames after 3 retries, want 1", len(got), tc.wantType)
+			}
+		})
+	}
+}
+
+func TestConcurrentRetriesPersistOneStableTerminalEvent(t *testing.T) {
+	mgr, err := session.NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := mgr.Ensure("race")
+	if err := sess.AddProviderMessageWithError(provider.Message{Role: "assistant", Content: "answer", RunID: "run"}); err != nil {
+		t.Fatal(err)
+	}
+	h := NewAgentHandler(&stubAgentRuntime{sessions: mgr, tools: tool.NewRegistry()})
+	h.store = newRunStore(t.TempDir())
+	now := time.Now().UTC()
+	run := persistedRun{ID: "run", SessionID: "race", ParentID: "parent", Message: "ask", State: "completed", CreatedAt: now, UpdatedAt: now}
+	if _, _, err := h.store.CreateRun(run); err != nil {
+		t.Fatal(err)
+	}
+	const retries = 12
+	clients := make([]*Client, retries)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range clients {
+		clients[i] = &Client{SessionID: "race", Send: make(chan *Message, 16)}
+		wg.Add(1)
+		go func(c *Client) {
+			defer wg.Done()
+			<-start
+			h.replayAcceptedRun(c, run)
+		}(clients[i])
+	}
+	close(start)
+	wg.Wait()
+	ends := journalOfType(t, h, "race", "run", TypeStreamEnd)
+	if len(ends) != 1 {
+		t.Fatalf("journal holds %d stream_end events, want 1", len(ends))
+	}
+	for i, c := range clients {
+		var got []string
+		for _, msg := range drainFrames(c) {
+			if msg.Type == TypeStreamEnd {
+				got = append(got, msg.EventID)
+			}
+		}
+		if len(got) != 1 || got[0] != ends[0].EventID {
+			t.Fatalf("client %d saw stream_end ids %v, journal has %s", i, got, ends[0].EventID)
+		}
+	}
+}
+
+func TestRetryAppendsOneAcceptedStatusPerRun(t *testing.T) {
+	h := NewAgentHandler(nil)
+	h.store = newRunStore(t.TempDir())
+	now := time.Now().UTC()
+	run := persistedRun{ID: "live", SessionID: "accepted", ParentID: "parent", Message: "ask", State: "running", CreatedAt: now, UpdatedAt: now}
+	if _, _, err := h.store.CreateRun(run); err != nil {
+		t.Fatal(err)
+	}
+	var first string
+	for i := 0; i < 5; i++ {
+		client := &Client{SessionID: "accepted", Send: make(chan *Message, 16)}
+		h.replayAcceptedRun(client, run)
+		var ids []string
+		for _, msg := range drainFrames(client) {
+			if msg.Type == TypeStatus && strings.Contains(string(msg.Data), "request already accepted") {
+				ids = append(ids, msg.EventID)
+			}
+		}
+		if len(ids) != 1 {
+			t.Fatalf("retry %d delivered %d accepted statuses, want 1", i, len(ids))
+		}
+		if i == 0 {
+			first = ids[0]
+		} else if ids[0] != first {
+			t.Fatalf("retry %d event_id %s differs from %s", i, ids[0], first)
+		}
+	}
+	if got := journalOfType(t, h, "accepted", "live", TypeStatus); len(got) != 1 {
+		t.Fatalf("journal holds %d status events after 5 retries, want 1", len(got))
+	}
+}
+
+func TestCancelOfFinishedRunDoesNotBroadcastCancelled(t *testing.T) {
+	h := NewAgentHandler(nil)
+	h.store = newRunStore(t.TempDir())
+	now := time.Now().UTC()
+	run := persistedRun{ID: "done", SessionID: "late", ParentID: "parent", Message: "ask", State: "completed", CreatedAt: now, UpdatedAt: now}
+	if _, _, err := h.store.CreateRun(run); err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{SessionID: "late", Send: make(chan *Message, 8)}
+	h.HandleMessage(client, &Message{Type: TypeCancel, ID: "stop", RunID: "done"})
+	for _, msg := range drainFrames(client) {
+		t.Fatalf("cancel of a completed run emitted %s %s", msg.Type, msg.Data)
+	}
+	if got, _, _ := h.store.GetRun("late", "done"); got.State != "completed" {
+		t.Fatalf("state = %q", got.State)
+	}
+	// An id the store has never seen still answers, as before.
+	h.HandleMessage(client, &Message{Type: TypeCancel, ID: "stop-2", RunID: "unknown"})
+	frames := drainFrames(client)
+	if len(frames) != 1 || statusState(frames[0]) != "cancelled" {
+		t.Fatalf("unknown run cancel frames = %#v", frames)
 	}
 }

@@ -133,6 +133,7 @@ type AgentHandler struct {
 	pendingCharts map[string]pendingChartApply
 	started       bool
 	replays       map[*Client]*clientReplayLock
+	runReplays    map[string]*clientReplayLock
 	historyMus    map[string]*sync.Mutex
 	mu            sync.Mutex
 }
@@ -2331,6 +2332,12 @@ func (h *AgentHandler) cancelRun(client *Client, sessionID, runID, parentID stri
 		cancel()
 	}
 	if target == nil {
+		// A run that already finished keeps its recorded outcome. Announcing
+		// cancelled would contradict the stream_end or error it delivered.
+		if run, ok, err := h.store.GetRun(sessionID, runID); err == nil && ok && runTerminal(run.State) {
+			logger.Info("run cancel ignored, run already finished", "session", sessionID, "run_id", runID, "state", run.State)
+			return
+		}
 		status, _ := NewMessage(TypeStatus, sessionID, StatusData{State: "cancelled", Message: "cancelled"})
 		status.ParentID = parentID
 		status.RunID = runID
