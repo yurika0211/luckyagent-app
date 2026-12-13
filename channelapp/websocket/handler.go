@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/yurika0211/lucky-agent/agent"
@@ -993,12 +994,13 @@ func (h *AgentHandler) handleChat(client *Client, msg *Message) {
 	}
 	stored, created, err := h.store.CreateRun(persisted)
 	if err != nil {
-		logger.Error("persist websocket run failed", "session", client.SessionID, "error", err)
-		code := "PERSIST_FAILED"
+		logger.Error("persist websocket run failed", "op", "create", "session", client.SessionID, "run_id", run.id, "path", persistencePath(err), "error", err)
+		// The store error carries the host's file paths; only the log keeps it.
 		if errors.Is(err, errRunConflict) {
-			code = "REQUEST_CONFLICT"
+			h.sendChatError(client, run.parentID, "REQUEST_CONFLICT", "run id already used with different input")
+			return
 		}
-		h.sendChatError(client, run.parentID, code, err.Error())
+		h.sendChatError(client, run.parentID, "PERSIST_FAILED", persistenceFailureMessage(err))
 		return
 	}
 	if !created {
@@ -1391,6 +1393,31 @@ func (h *AgentHandler) runPersistenceError(sessionID, runID string) error {
 	return nil
 }
 
+func persistencePath(err error) string {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return pathErr.Path
+	}
+	return ""
+}
+
+// storageErrorCategory names a storage failure without exposing its path or
+// text. The full error belongs in the server log, never in a client frame.
+func storageErrorCategory(err error) string {
+	switch {
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		return "disk full"
+	case errors.Is(err, os.ErrPermission):
+		return "permission denied"
+	default:
+		return "storage error"
+	}
+}
+
+func persistenceFailureMessage(err error) string {
+	return "run persistence failed (" + storageErrorCategory(err) + "); execution stopped"
+}
+
 func (h *AgentHandler) failPersistence(client *Client, sessionID, runID, parentID string, err error) {
 	h.mu.Lock()
 	var cancel context.CancelFunc
@@ -1411,13 +1438,13 @@ func (h *AgentHandler) failPersistence(client *Client, sessionID, runID, parentI
 	}
 	sink := h.eventSink
 	h.mu.Unlock()
-	logger.Error("persist websocket run failed", "session", sessionID, "run_id", runID, "error", err)
+	logger.Error("persist websocket run failed", "op", "update", "session", sessionID, "run_id", runID, "path", persistencePath(err), "error", err)
 	if cancel != nil {
 		cancel()
 	}
 	// This notification cannot use emit: the same failing store must not hide
 	// the error or recursively try to persist it. It has no durable replay cursor.
-	msg, _ := NewMessage(TypeError, sessionID, ErrorData{Code: "PERSIST_FAILED", Message: "run persistence failed; execution stopped"})
+	msg, _ := NewMessage(TypeError, sessionID, ErrorData{Code: "PERSIST_FAILED", Message: persistenceFailureMessage(err)})
 	msg.RunID, msg.ParentID = runID, parentID
 	msg.ID, msg.EventID = "", ""
 	// The terminal frame is best-effort and not replayable. emit would write
@@ -2582,11 +2609,12 @@ func (h *AgentHandler) boundRunSession(sessionID, runID string) *session.Session
 }
 
 func (h *AgentHandler) sendSessionHistoryError(client *Client, runID, parentID string, err error) {
-	code := "SESSION_HISTORY_FAILED"
+	code, category := "SESSION_HISTORY_FAILED", storageErrorCategory(err)
 	if errors.Is(err, session.ErrSessionDeleted) {
-		code = "SESSION_DELETED"
+		code, category = "SESSION_DELETED", "session deleted"
 	}
-	msg, _ := NewMessage(TypeError, client.SessionID, ErrorData{Code: code, Message: "load session history failed: " + err.Error()})
+	logger.Error("load session history failed", "session", client.SessionID, "run_id", runID, "error", err)
+	msg, _ := NewMessage(TypeError, client.SessionID, ErrorData{Code: code, Message: "load session history failed (" + category + ")"})
 	msg.ParentID = parentID
 	h.emit(client, client.SessionID, runID, msg)
 	h.emit(client, client.SessionID, runID, terminalStatus(client.SessionID, parentID, runID, "error"))
