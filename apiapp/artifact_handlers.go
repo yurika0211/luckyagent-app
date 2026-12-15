@@ -25,11 +25,21 @@ type sessionHistoryMessage struct {
 	Attachments []gateway.Attachment `json:"attachments,omitempty"`
 }
 
+// historyToolAttachmentPayload mirrors the shapes a tool result can use to
+// report a produced file. It must stay a superset of the live websocket
+// equivalent (channelapp/websocket.Attachments): a field the live path honours
+// but this struct ignores makes history disagree with the turn the user just
+// saw. file_name/file_url were missing and delivered files lost both their
+// display name and, for URL-only tools, their history attachment entirely.
 type historyToolAttachmentPayload struct {
 	Paths      []string `json:"paths"`
 	Path       string   `json:"path"`
 	OutputPath string   `json:"output_path"`
 	FilePath   string   `json:"file_path"`
+	FileName   string   `json:"file_name"`
+	FileURL    string   `json:"file_url"`
+	MimeType   string   `json:"mime_type"`
+	FileSize   int64    `json:"file_size"`
 }
 
 func (s *Server) historyMessages(messages []provider.Message) []sessionHistoryMessage {
@@ -60,8 +70,23 @@ func (s *Server) historyMessagesWithOptions(messages []provider.Message, include
 		if json.Unmarshal([]byte(message.Content), &payload) == nil {
 			paths := append([]string{}, payload.Paths...)
 			paths = append(paths, payload.Path, payload.OutputPath, payload.FilePath)
+			resolvedFromPath := false
 			for _, path := range paths {
 				if attachment, ok := s.attachmentForArtifact(path, fallbackType); ok {
+					// file_send stores the file under a random on-disk name and
+					// reports the name the user should see in file_name, exactly
+					// like the live websocket path does.
+					if path == payload.FilePath {
+						attachment = withHistoryDisplayName(attachment, payload.FileName)
+					}
+					resolvedFromPath = true
+					item.Attachments = appendUniqueHistoryAttachments(item.Attachments, attachment)
+				}
+			}
+			// A tool that only reports a URL has no local path to stat. The live
+			// path still renders it, so history must not drop it.
+			if !resolvedFromPath {
+				if attachment, ok := historyAttachmentFromURL(payload, fallbackType); ok {
 					item.Attachments = appendUniqueHistoryAttachments(item.Attachments, attachment)
 				}
 			}
@@ -85,7 +110,109 @@ func (s *Server) historyMessagesWithOptions(messages []provider.Message, include
 		}
 		result = append(result, item)
 	}
+	promoteToolAttachmentsToAssistant(result)
 	return result
+}
+
+// promoteToolAttachmentsToAssistant copies attachments reported by a tool onto
+// the assistant answer that closes the same turn.
+//
+// A live turn already puts these on stream_end, but the persisted assistant row
+// never carries provider.Message.Attachments, so a reloaded session used to show
+// a delivered file only inside the collapsed tool card (see #611 and #88). Tool
+// rows keep their copy so an expanded tool card still lists the artifact.
+func promoteToolAttachmentsToAssistant(items []sessionHistoryMessage) {
+	var pending []gateway.Attachment
+	for index := range items {
+		item := &items[index]
+		switch strings.ToLower(strings.TrimSpace(item.Role)) {
+		case "user":
+			pending = nil
+		case "tool":
+			for _, attachment := range item.Attachments {
+				pending = appendUniqueHistoryAttachments(pending, attachment)
+			}
+		case "assistant":
+			// Only the row that ends the turn owns the deliverable; a row that
+			// still calls tools is intermediate commentary.
+			if len(pending) == 0 || len(item.ToolCalls) > 0 || strings.TrimSpace(item.Content) == "" {
+				continue
+			}
+			for _, attachment := range pending {
+				item.Attachments = appendUniqueHistoryAttachments(item.Attachments, attachment)
+			}
+			pending = nil
+		}
+	}
+}
+
+// displayHistoryFileName accepts a filesystem- or URL-shaped name from a tool
+// result and reduces it to the base name shown to the user.
+func displayHistoryFileName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+	if name == "" || name == "." || name == ".." || name == string(filepath.Separator) {
+		return ""
+	}
+	return name
+}
+
+// withHistoryDisplayName swaps the hashed on-disk name for the name the tool
+// reported, keeping the URL derived from the real path.
+func withHistoryDisplayName(attachment gateway.Attachment, reported string) gateway.Attachment {
+	if name := displayHistoryFileName(reported); name != "" {
+		attachment.FileName = name
+	}
+	return attachment
+}
+
+// historyAttachmentFromURL rebuilds an attachment from a tool-reported URL when
+// no local path could be inspected. Absolute http(s) URLs and the API-relative
+// artifact URLs this server hands out are both accepted, matching the live
+// websocket path.
+func historyAttachmentFromURL(payload historyToolAttachmentPayload, fallbackType gateway.AttachmentType) (gateway.Attachment, bool) {
+	rawURL := strings.TrimSpace(payload.FileURL)
+	if rawURL == "" {
+		return gateway.Attachment{}, false
+	}
+	lowered := strings.ToLower(rawURL)
+	external := strings.HasPrefix(lowered, "http://") || strings.HasPrefix(lowered, "https://")
+	if external {
+		parsed, err := url.Parse(rawURL)
+		if err != nil || parsed.Host == "" {
+			return gateway.Attachment{}, false
+		}
+	} else if !strings.HasPrefix(rawURL, "/") {
+		return gateway.Attachment{}, false
+	}
+
+	name := displayHistoryFileName(payload.FileName)
+	if name == "" {
+		if parsed, err := url.Parse(rawURL); err == nil {
+			candidate := parsed.Query().Get("path")
+			if candidate == "" {
+				candidate = parsed.Path
+			}
+			name = displayHistoryFileName(filepath.Base(filepath.FromSlash(candidate)))
+		}
+	}
+	if name == "" {
+		name = "attachment"
+	}
+	mimeType := strings.TrimSpace(payload.MimeType)
+	if mimeType == "" {
+		mimeType = mime.TypeByExtension(filepath.Ext(name))
+	}
+	return gateway.Attachment{
+		Type:     attachmentTypeForMIME(mimeType, fallbackType),
+		FileURL:  rawURL,
+		FileName: name,
+		MimeType: mimeType,
+		FileSize: payload.FileSize,
+	}, true
 }
 
 func truncateHistoryContent(text string, maxChars int) string {
