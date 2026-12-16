@@ -580,7 +580,6 @@ func runConfigTimeout(cmd *cobra.Command, args []string) error {
 	fmt.Printf("  Delegate Task:               %ds (%s)  [delegate.timeout_seconds]\n", cfg.Delegate.TimeoutSeconds, formatTimeoutDuration(cfg.Delegate.TimeoutSeconds))
 	fmt.Printf("  Delegate Child Loop:         %ds (%s)  [delegate.child.timeout_seconds]\n", cfg.Delegate.Child.TimeoutSeconds, formatTimeoutDuration(cfg.Delegate.Child.TimeoutSeconds))
 	fmt.Printf("  Simple Local Inspection:     %ds (%s)  [agent.simple_local_inspection.timeout_seconds]\n", cfg.Agent.SimpleLocalInspection.TimeoutSeconds, formatTimeoutDuration(cfg.Agent.SimpleLocalInspection.TimeoutSeconds))
-	fmt.Printf("  OpenCLI:                     %ds (%s)  [opencli.timeout_seconds]\n", cfg.OpenCLI.TimeoutSeconds, formatTimeoutDuration(cfg.OpenCLI.TimeoutSeconds))
 	fmt.Printf("  Computer Use (total):        %ds (%s)  [tools.computer_use.timeout_seconds]\n", cfg.Tools.ComputerUse.TimeoutSeconds, formatTimeoutDuration(cfg.Tools.ComputerUse.TimeoutSeconds))
 	fmt.Printf("  Computer Use (step):         %ds (%s)  [tools.computer_use.step_timeout_seconds]\n", cfg.Tools.ComputerUse.StepTimeoutSeconds, formatTimeoutDuration(cfg.Tools.ComputerUse.StepTimeoutSeconds))
 	fmt.Printf("  Circuit Breaker:              %ds (%s)  [circuit_breaker.timeout_seconds]\n", cfg.CircuitBreaker.TimeoutSeconds, formatTimeoutDuration(cfg.CircuitBreaker.TimeoutSeconds))
