@@ -221,7 +221,6 @@ func TestRunConfigTimeoutPrintsEffectiveValues(t *testing.T) {
 		"Telegram Gateway Chat:       600s (10m)",
 		"Agent Loop:                  60s (1m)",
 		"Simple Local Inspection:     25s",
-		"OpenCLI:                     20s",
 		"Computer Use (total):        300s (5m)",
 		"Computer Use (step):         30s",
 		"Hooks:                        30s",
