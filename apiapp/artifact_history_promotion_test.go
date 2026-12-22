@@ -1,6 +1,11 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -8,6 +13,193 @@ import (
 	"github.com/yurika0211/lucky-agent/agent"
 	"github.com/yurika0211/luckyagent-runtime/provider"
 )
+
+func TestSessionHistoryOnlyAttachesDeliveredFiles(t *testing.T) {
+	const id = "history-delivered-files"
+	const fileName = "report.html"
+	const fileURL = "/api/v1/artifacts?path=workspace%2Fdeliverables%2F84e254eec0a6e3d5.html"
+	server := seedHistorySession(t, id, 0)
+	sess, ok := server.agent.Sessions().Get(id)
+	if !ok {
+		t.Fatal("session missing")
+	}
+	// The old text scanner recognizes paths containing this workspace prefix.
+	terminalPath := writeDeliverableForTest(t, server.agent, "workspace/.luckyagent/workspace/build-output.html")
+	deliveredPath := writeDeliverableForTest(t, server.agent, "workspace/deliverables/84e254eec0a6e3d5.html")
+	readResult, err := json.Marshal(map[string]string{"path": terminalPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendResult, err := json.Marshal(map[string]string{"file_path": deliveredPath, "file_name": fileName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := []provider.Message{
+		{Role: "user", Content: "Send me the report."},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{
+			{ID: "terminal-call", Name: "terminal"},
+			{ID: "read-call", Name: "file_read"},
+			{ID: "send-call", Name: "file_send"},
+		}},
+		{Role: "tool", Name: "terminal", ToolCallID: "terminal-call", Content: "Build output:\n" + terminalPath},
+		{Role: "tool", Name: "file_read", ToolCallID: "read-call", Content: string(readResult)},
+		{Role: "tool", Name: "file_send", ToolCallID: "send-call", Content: string(sendResult)},
+		{Role: "assistant", Content: "I sent the report. Build output:\n" + terminalPath},
+	}
+	for _, message := range messages {
+		sess.AddProviderMessage(message)
+	}
+
+	page := fetchHistory(t, server, id, "?limit=40&include=full")
+	if len(page.Messages) != len(messages) {
+		t.Fatalf("got %d messages, want %d", len(page.Messages), len(messages))
+	}
+	for i, got := range page.Messages {
+		if got.Content != messages[i].Content {
+			t.Errorf("message %d content = %q, want %q", i, got.Content, messages[i].Content)
+		}
+		if messages[i].Name != "file_send" && i != len(messages)-1 {
+			if len(got.Attachments) != 0 {
+				t.Errorf("message %d (%s %s) attachments = %+v, want none", i, got.Role, got.Name, got.Attachments)
+			}
+			continue
+		}
+		if len(got.Attachments) != 1 || got.Attachments[0].FileName != fileName || got.Attachments[0].FileURL != fileURL {
+			t.Errorf("message %d (%s %s) attachments = %+v, want only %s at %s", i, got.Role, got.Name, got.Attachments, fileName, fileURL)
+		}
+	}
+}
+
+func TestSessionHistoryKeepsUnifiedImageGeneration(t *testing.T) {
+	const id = "history-image-generation"
+	const fileURL = "/api/v1/artifacts?path=workspace%2Fgenerated-images%2Fpreview.png"
+	server := seedHistorySession(t, id, 0)
+	sess, ok := server.agent.Sessions().Get(id)
+	if !ok {
+		t.Fatal("session missing")
+	}
+	sourcePath := writeDeliverableForTest(t, server.agent, "workspace/source.png")
+	generatedPath := writeDeliverableForTest(t, server.agent, "workspace/generated-images/preview.png")
+	analysis, err := json.Marshal(map[string]string{"path": sourcePath, "summary": "The source is a diagram."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	generation, err := json.Marshal(map[string][]string{"paths": {generatedPath}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range []provider.Message{
+		{Role: "user", Content: "Create a preview of the diagram."},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{
+			{ID: "analysis", Name: "image"},
+			{ID: "generation", Name: "image"},
+		}},
+		{Role: "tool", Name: "image", ToolCallID: "analysis", Content: string(analysis)},
+		{Role: "tool", Name: "image", ToolCallID: "generation", Content: string(generation)},
+		{Role: "assistant", Content: "I generated the preview."},
+	} {
+		sess.AddProviderMessage(message)
+	}
+
+	page := fetchHistory(t, server, id, "?limit=3&include=full")
+	if len(page.Messages) != 3 {
+		t.Fatalf("got %d messages, want the two tool results and final answer", len(page.Messages))
+	}
+	if got := page.Messages[0]; got.Content != string(analysis) || len(got.Attachments) != 0 {
+		t.Errorf("image analysis content=%q attachments=%+v", got.Content, got.Attachments)
+	}
+	for _, got := range page.Messages[1:] {
+		if len(got.Attachments) != 1 {
+			t.Errorf("%s attachments = %+v, want the generated image", got.Role, got.Attachments)
+			continue
+		}
+		attachment := got.Attachments[0]
+		if attachment.Type != "image" || attachment.FilePath != generatedPath || attachment.FileURL != fileURL {
+			t.Errorf("%s attachment = %+v, want generated image at %s", got.Role, attachment, fileURL)
+		}
+	}
+}
+
+func TestSessionHistoryRecoversFileSendWithoutToolName(t *testing.T) {
+	const id = "history-unnamed-file-send"
+	const fileName = "original.html"
+	const fileURL = "/api/v1/artifacts?path=workspace%2Fdeliverables%2F90b11e5.html"
+	server := seedHistorySession(t, id, 0)
+	sess, ok := server.agent.Sessions().Get(id)
+	if !ok {
+		t.Fatal("session missing")
+	}
+	path := writeDeliverableForTest(t, server.agent, "workspace/deliverables/90b11e5.html")
+	result, err := json.Marshal(map[string]string{"file_path": path, "file_name": fileName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range []provider.Message{
+		{Role: "user", Content: "Send the original file."},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: "send-call", Name: "file_send"}}},
+		{Role: "tool", ToolCallID: "send-call", Content: string(result)},
+		{Role: "assistant", Content: "I sent the original file."},
+		{Role: "user", Content: "Thanks."},
+	} {
+		sess.AddProviderMessage(message)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		limit    int
+		returned int
+		hasMore  bool
+	}{
+		{name: "tool call in page", limit: 40, returned: 4},
+		{name: "tool call on earlier page", limit: 2, returned: 2, hasMore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const offset = 1
+			query := fmt.Sprintf("?limit=%d&offset=%d&include=full", tc.limit, offset)
+			page := fetchHistory(t, server, id, query)
+			if page.MessageCount != 5 || page.Limit != tc.limit || page.Offset != offset || page.Returned != tc.returned || page.HasMore != tc.hasMore || len(page.Messages) != tc.returned {
+				t.Fatalf("unexpected pagination: %+v", page)
+			}
+			for _, got := range page.Messages[len(page.Messages)-2:] {
+				if len(got.Attachments) != 1 || got.Attachments[0].FileName != fileName || got.Attachments[0].FileURL != fileURL {
+					t.Errorf("%s attachments = %+v, want %s at %s", got.Role, got.Attachments, fileName, fileURL)
+				}
+			}
+		})
+	}
+
+	t.Run("interrupted lookup", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/sessions/"+id+"?limit=2&offset=1&include=full", nil)
+		response := httptest.NewRecorder()
+		server.handleSessionByID(response, req)
+		if response.Code != http.StatusOK || response.Header().Get("ETag") != "" || response.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("status=%d headers=%v body=%s", response.Code, response.Header(), response.Body.String())
+		}
+		var page historyPage
+		if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Messages) != 2 || page.Messages[0].Content != string(result) || page.Messages[1].Content != "I sent the original file." {
+			t.Fatalf("unexpected history page: %+v", page)
+		}
+	})
+
+	t.Run("call in previous user turn", func(t *testing.T) {
+		sess.AddProviderMessage(provider.Message{Role: "tool", ToolCallID: "send-call", Content: string(result)})
+		sess.AddProviderMessage(provider.Message{Role: "assistant", Content: "You're welcome."})
+		page := fetchHistory(t, server, id, "?limit=2&include=full")
+		if len(page.Messages) != 2 {
+			t.Fatalf("got %d messages, want 2", len(page.Messages))
+		}
+		for _, got := range page.Messages {
+			if len(got.Attachments) != 0 {
+				t.Errorf("%s attachments = %+v, want none for an unmatched call in this turn", got.Role, got.Attachments)
+			}
+		}
+	})
+}
 
 // writeDeliverableForTest creates a file under the agent workspace so it is
 // reachable through the artifact endpoint, mirroring how file_send stores an

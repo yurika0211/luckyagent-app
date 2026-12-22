@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/yurika0211/luckyagent-runtime/provider"
@@ -43,6 +44,31 @@ func TestSessionHistoryNotModifiedSkipsBodies(t *testing.T) {
 	}
 	if second.Header().Get("ETag") != etag {
 		t.Fatalf("304 etag=%q want %q", second.Header().Get("ETag"), etag)
+	}
+}
+
+func TestSessionHistoryRefreshesPreAttachmentFixETag(t *testing.T) {
+	const id = "history-etag-attachments"
+	const query = "?limit=40"
+	server := seedHistorySession(t, id, 2)
+	current := historyGET(t, server, id, query)
+	if current.status != http.StatusOK || current.etag == "" {
+		t.Fatalf("status=%d etag=%q body=%s", current.status, current.etag, current.body)
+	}
+
+	legacyETag := strings.Replace(current.etag, `"v2-`, `"`, 1)
+	refreshed := historyGET(t, server, id, query, legacyETag)
+	if refreshed.status != http.StatusOK || refreshed.etag != current.etag {
+		t.Fatalf("legacy etag %q: status=%d etag=%q body=%s", legacyETag, refreshed.status, refreshed.etag, refreshed.body)
+	}
+	var page historyPage
+	if err := json.Unmarshal([]byte(refreshed.body), &page); err != nil || len(page.Messages) != 2 {
+		t.Fatalf("messages missing: %v %s", err, refreshed.body)
+	}
+
+	cached := historyGET(t, server, id, query, current.etag)
+	if cached.status != http.StatusNotModified || cached.etag != current.etag || cached.body != "" {
+		t.Fatalf("current etag %q: status=%d etag=%q body=%s", current.etag, cached.status, cached.etag, cached.body)
 	}
 }
 
@@ -106,6 +132,9 @@ func TestSessionHistoryCountsOmitsBodies(t *testing.T) {
 	}
 	if got.etag == "" {
 		t.Fatal("counts response missing etag")
+	}
+	if strings.HasPrefix(got.etag, `"v2-`) {
+		t.Fatalf("counts response received the message history etag version: %q", got.etag)
 	}
 }
 

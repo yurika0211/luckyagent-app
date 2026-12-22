@@ -11,6 +11,13 @@ with and without pagination. The `/tools` trace subresource uses the same
 policy. Failed reads do not return a successful empty history or trace. A
 later request can retry after the underlying storage is repaired.
 
+History includes stored attachments and image content parts, structured file
+results from `file_send`, `image_generate`, and `text_to_speech`, and generated
+images the `image` tool reports in `paths`. Final assistant answers also support
+explicit `MEDIA:` directives. Paths printed by terminal commands or mentioned
+in ordinary message text remain text. Delivered tool attachments also appear
+on the final assistant answer when both rows are on the same history page.
+
 Title persistence errors from `POST /api/v1/sessions` and metadata errors from
 `PATCH /api/v1/sessions/{id}` are returned to the caller. They are not
 acknowledged as successful writes. A history, trace or metadata operation
