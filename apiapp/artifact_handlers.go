@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"mime"
@@ -13,6 +14,7 @@ import (
 	"github.com/yurika0211/lucky-agent/agent"
 	"github.com/yurika0211/luckyagent-runtime/gateway"
 	"github.com/yurika0211/luckyagent-runtime/provider"
+	"github.com/yurika0211/luckyagent-runtime/session"
 )
 
 type artifactRoot struct {
@@ -25,12 +27,9 @@ type sessionHistoryMessage struct {
 	Attachments []gateway.Attachment `json:"attachments,omitempty"`
 }
 
-// historyToolAttachmentPayload mirrors the shapes a tool result can use to
-// report a produced file. It must stay a superset of the live websocket
-// equivalent (channelapp/websocket.Attachments): a field the live path honours
-// but this struct ignores makes history disagree with the turn the user just
-// saw. file_name/file_url were missing and delivered files lost both their
-// display name and, for URL-only tools, their history attachment entirely.
+// historyToolAttachmentPayload holds the structured file fields supported by
+// history. A delivery tool can report a display name and URL separately from
+// its local file path.
 type historyToolAttachmentPayload struct {
 	Paths      []string `json:"paths"`
 	Path       string   `json:"path"`
@@ -43,14 +42,17 @@ type historyToolAttachmentPayload struct {
 }
 
 func (s *Server) historyMessages(messages []provider.Message) []sessionHistoryMessage {
-	return s.historyMessagesWithOptions(messages, true, 0)
+	return s.historyMessagesWithOptions(messages, true, 0, nil)
 }
 
 // historyMessagesWithOptions builds API history payloads. When includeFull is
 // false, each message body is capped at previewChars (runes).
-func (s *Server) historyMessagesWithOptions(messages []provider.Message, includeFull bool, previewChars int) []sessionHistoryMessage {
+func (s *Server) historyMessagesWithOptions(messages []provider.Message, includeFull bool, previewChars int, toolCallNames map[string]string) []sessionHistoryMessage {
 	if previewChars <= 0 {
 		previewChars = 4000
+	}
+	if toolCallNames == nil {
+		toolCallNames = make(map[string]string)
 	}
 	result := make([]sessionHistoryMessage, 0, len(messages))
 	for _, message := range messages {
@@ -58,43 +60,29 @@ func (s *Server) historyMessagesWithOptions(messages []provider.Message, include
 			Message:     message,
 			Attachments: append([]gateway.Attachment(nil), message.Attachments...),
 		}
-		fallbackType := gateway.AttachmentDocument
-		switch strings.ToLower(strings.TrimSpace(message.Name)) {
-		case "image_generate":
-			fallbackType = gateway.AttachmentImage
-		case "text_to_speech":
-			fallbackType = gateway.AttachmentAudio
-		}
-
-		var payload historyToolAttachmentPayload
-		if json.Unmarshal([]byte(message.Content), &payload) == nil {
-			paths := append([]string{}, payload.Paths...)
-			paths = append(paths, payload.Path, payload.OutputPath, payload.FilePath)
-			resolvedFromPath := false
-			for _, path := range paths {
-				if attachment, ok := s.attachmentForArtifact(path, fallbackType); ok {
-					// file_send stores the file under a random on-disk name and
-					// reports the name the user should see in file_name, exactly
-					// like the live websocket path does.
-					if path == payload.FilePath {
-						attachment = withHistoryDisplayName(attachment, payload.FileName)
-					}
-					resolvedFromPath = true
+		switch strings.ToLower(strings.TrimSpace(message.Role)) {
+		case "user":
+			clear(toolCallNames)
+		case "tool":
+			name := message.Name
+			// Older results may carry the assistant's call ID without a tool name.
+			if strings.TrimSpace(name) == "" {
+				name = toolCallNames[message.ToolCallID]
+			}
+			item.Attachments = s.appendHistoryToolAttachments(item.Attachments, name, message.Content)
+		case "assistant":
+			for _, call := range message.ToolCalls {
+				if call.ID != "" {
+					toolCallNames[call.ID] = call.Name
+				}
+			}
+			if len(message.ToolCalls) == 0 {
+				content, attachments := s.attachmentsFromMediaDirectives(message.Content)
+				item.Content = content
+				for _, attachment := range attachments {
 					item.Attachments = appendUniqueHistoryAttachments(item.Attachments, attachment)
 				}
 			}
-			// A tool that only reports a URL has no local path to stat. The live
-			// path still renders it, so history must not drop it.
-			if !resolvedFromPath {
-				if attachment, ok := historyAttachmentFromURL(payload, fallbackType); ok {
-					item.Attachments = appendUniqueHistoryAttachments(item.Attachments, attachment)
-				}
-			}
-		}
-		response, responseAttachments := s.attachmentsFromResponse(message.Content)
-		item.Content = response
-		for _, attachment := range responseAttachments {
-			item.Attachments = appendUniqueHistoryAttachments(item.Attachments, attachment)
 		}
 		for _, part := range message.ContentParts {
 			if part.Image == nil {
@@ -112,6 +100,114 @@ func (s *Server) historyMessagesWithOptions(messages []provider.Message, include
 	}
 	promoteToolAttachmentsToAssistant(result)
 	return result
+}
+
+// leadingUnmatchedToolCalls finds unnamed results whose calls may be on an
+// earlier page of the same turn.
+func leadingUnmatchedToolCalls(messages []provider.Message) map[string]struct{} {
+	for i, message := range messages {
+		if strings.EqualFold(strings.TrimSpace(message.Role), "user") {
+			messages = messages[:i]
+			break
+		}
+	}
+	missing := make(map[string]struct{})
+	for i := len(messages) - 1; i >= 0; i-- {
+		message := messages[i]
+		switch strings.ToLower(strings.TrimSpace(message.Role)) {
+		case "tool":
+			if message.ToolCallID != "" && strings.TrimSpace(message.Name) == "" {
+				missing[message.ToolCallID] = struct{}{}
+			}
+		case "assistant":
+			for _, call := range message.ToolCalls {
+				delete(missing, call.ID)
+			}
+		}
+	}
+	return missing
+}
+
+// historyToolCallNamesBeforePage reads metadata for missing names at the start
+// of a page. An interrupted lookup makes the projected page uncacheable.
+func historyToolCallNamesBeforePage(ctx context.Context, sess *session.Session, messages []provider.Message, offset, total int) (map[string]string, bool) {
+	missing := leadingUnmatchedToolCalls(messages)
+	if len(missing) == 0 {
+		return nil, true
+	}
+	names := make(map[string]string, len(missing))
+	for olderOffset := offset + len(messages); olderOffset < total; {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		older, olderTotal, _, err := sess.GetMessagesPage(defaultHistoryLimit, olderOffset)
+		if err != nil || olderTotal != total || len(older) == 0 {
+			// A changed total can shift offsets working back from the newest end.
+			return nil, false
+		}
+		for i := len(older) - 1; i >= 0; i-- {
+			message := older[i]
+			switch strings.ToLower(strings.TrimSpace(message.Role)) {
+			case "user":
+				return names, true
+			case "assistant":
+				for _, call := range message.ToolCalls {
+					if _, wanted := missing[call.ID]; wanted {
+						names[call.ID] = call.Name
+						delete(missing, call.ID)
+					}
+				}
+				if len(missing) == 0 {
+					return names, true
+				}
+			}
+		}
+		olderOffset += len(older)
+	}
+	return names, true
+}
+
+func (s *Server) appendHistoryToolAttachments(attachments []gateway.Attachment, name, raw string) []gateway.Attachment {
+	name = strings.ToLower(strings.TrimSpace(name))
+	var fallbackType gateway.AttachmentType
+	switch name {
+	case "file_send":
+		fallbackType = gateway.AttachmentDocument
+	case "image", "image_generate":
+		fallbackType = gateway.AttachmentImage
+	case "text_to_speech":
+		fallbackType = gateway.AttachmentAudio
+	default:
+		return attachments
+	}
+
+	var payload historyToolAttachmentPayload
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return attachments
+	}
+	if name == "image" {
+		// The unified image tool reports generated files in paths.
+		payload = historyToolAttachmentPayload{Paths: payload.Paths}
+	}
+	paths := append(payload.Paths, payload.Path, payload.OutputPath, payload.FilePath)
+	resolvedFromPath := false
+	for _, path := range paths {
+		attachment, ok := s.attachmentForArtifact(path, fallbackType)
+		if !ok {
+			continue
+		}
+		if path == payload.FilePath {
+			attachment = withHistoryDisplayName(attachment, payload.FileName)
+		}
+		resolvedFromPath = true
+		attachments = appendUniqueHistoryAttachments(attachments, attachment)
+	}
+	if !resolvedFromPath {
+		if attachment, ok := historyAttachmentFromURL(payload, fallbackType); ok {
+			attachments = appendUniqueHistoryAttachments(attachments, attachment)
+		}
+	}
+	return attachments
 }
 
 // promoteToolAttachmentsToAssistant copies attachments reported by a tool onto
@@ -235,8 +331,8 @@ func truncateHistoryContent(text string, maxChars int) string {
 	return string(runes[:keep]) + marker
 }
 
-func (s *Server) attachmentsFromResponse(raw string) (string, []gateway.Attachment) {
-	references := append(agent.MediaReferences(raw), agent.ArtifactReferences(raw)...)
+func (s *Server) attachmentsFromMediaDirectives(raw string) (string, []gateway.Attachment) {
+	references := agent.MediaReferences(raw)
 	if len(references) == 0 {
 		return raw, nil
 	}
