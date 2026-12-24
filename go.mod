@@ -14,7 +14,7 @@ require (
 	github.com/yurika0211/lucky-agent/agent v0.3.12
 	github.com/yurika0211/luckyagent-orchestrator v0.1.4
 	github.com/yurika0211/luckyagent-plugins v0.1.0
-	github.com/yurika0211/luckyagent-runtime v0.3.16
+	github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261224023543-647d6e0e9674
 	golang.org/x/term v0.41.0
 	google.golang.org/grpc v1.80.0
 	google.golang.org/protobuf v1.36.11
@@ -29,7 +29,7 @@ require (
 	github.com/larksuite/oapi-sdk-go/v3 v3.11.0 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/yuin/goldmark v1.3.5 // indirect
-	github.com/yurika0211/aestus v0.1.1 // indirect
+	github.com/yurika0211/aestus v0.1.2-0.20261223162305-c49fe9453bd9 // indirect
 	go.opentelemetry.io/otel v1.43.0 // indirect
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.43.0 // indirect
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc v1.43.0 // indirect
