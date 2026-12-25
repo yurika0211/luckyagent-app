@@ -105,6 +105,9 @@ type Server struct {
 	// QR pairing keys live only in this process. A restart drops them.
 	pairing *pairingStore
 
+	// Persisted deliverable download link metadata (SHA-256 token hashes).
+	deliverableLinks *deliverableLinkStore
+
 	// Proactive behavior M0-M2 pipeline, store, ingress, and session ownership.
 	behaviorStore      *behavior.Store
 	behaviorCollector  *behavior.Collector
@@ -280,11 +283,20 @@ func New(a *agent.Agent, cfg ServerConfig) *Server {
 		pairing:         newPairingStore(),
 	}
 	if a != nil {
-		store, err := openPerfDiagnosticsStore(a.Config().HomeDir())
-		if err != nil {
-			logger.Warn("performance diagnostics storage unavailable", "error", err)
-		} else {
-			server.perfDiagnostics = store
+		if a.Config() != nil {
+			homeDir := a.Config().HomeDir()
+			store, err := openPerfDiagnosticsStore(homeDir)
+			if err != nil {
+				logger.Warn("performance diagnostics storage unavailable", "error", err)
+			} else {
+				server.perfDiagnostics = store
+			}
+			linkStore, err := openDeliverableLinkStore(homeDir)
+			if err != nil {
+				logger.Warn("deliverable link storage unavailable", "error", err)
+			} else {
+				server.deliverableLinks = linkStore
+			}
 		}
 		server.initProactiveBehavior()
 	}
@@ -475,6 +487,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/v1/diagnostics/perf", s.handlePerfDiagnostics)
 	s.registerProactiveBehaviorRoutes(mux)
 	s.registerPluginManagementRoutes(mux)
+	s.registerConsoleRoutes(mux)
 
 	var handler http.Handler = mux
 
@@ -2113,6 +2126,15 @@ func (s *Server) sendJSON(w http.ResponseWriter, status int, data interface{}) {
 
 func (s *Server) sendError(w http.ResponseWriter, msg string, code int, details string) {
 	transport.SendError(w, msg, code, details)
+}
+
+func (s *Server) registerConsoleRoutes(mux *http.ServeMux) {
+	s.registerTerminalRoutes(mux)
+	s.registerLogRoutes(mux)
+	s.registerUsageRoutes(mux)
+	s.registerWorkspaceRoutes(mux)
+	s.registerDeliverableRoutes(mux)
+	s.registerToolDownloadRoutes(mux)
 }
 
 func (s *Server) registerRoutes(mux *http.ServeMux, routes []routeEntry) {
