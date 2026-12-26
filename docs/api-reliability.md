@@ -22,7 +22,8 @@ revoking links retain the normal API authentication policy. Revoke via
 `DELETE /api/v1/deliverables/links/{id}`.
 
 Share the URL over HTTPS and keep it private. The application masks the
-link path before request logging and tracing. Configure reverse proxies to
+link path before request logging and tracing. Noncanonical link paths are
+rejected without redirecting to the token URL. Configure reverse proxies to
 redact the same path in their own logs.
 
 ## HTTP chat

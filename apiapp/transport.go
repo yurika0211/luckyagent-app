@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"path"
 	"strings"
 
 	transport "github.com/yurika0211/luckyagent-api"
@@ -36,8 +37,8 @@ func (s *Server) protectedHTTPHandler(mux http.Handler) http.Handler {
 	links := transport.NewMiddleware(cfg, s.rateLimiter, s.knownDeliverableToken, s.countHTTPPanic)
 	download := links.Protect(http.HandlerFunc(s.handleDeliverableLinkByToken))
 	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && validDeliverableToken(r.PathValue("downloadToken")) {
-			r.Header.Set("X-API-Key", r.PathValue("downloadToken"))
+		if token := r.PathValue("deliverableLink"); r.Method == http.MethodGet && validDeliverableToken(token) {
+			r.Header.Set("X-API-Key", token)
 			download.ServeHTTP(w, r)
 			return
 		}
@@ -56,11 +57,16 @@ func (s *Server) protectedHTTPHandler(mux http.Handler) http.Handler {
 // including DELETE by token and malformed requests.
 func redactDeliverablePath(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if value, ok := strings.CutPrefix(r.URL.Path, deliverableLinkPrefix); ok {
+		raw := r.URL.Path
+		clean := path.Clean(raw)
+		value, direct := strings.CutPrefix(raw, deliverableLinkPrefix)
+		if direct || strings.HasPrefix(clean, deliverableLinkPrefix) ||
+			(raw != clean && clean == strings.TrimSuffix(deliverableLinkPrefix, "/")) {
 			r = r.Clone(r.Context())
-			r.SetPathValue("deliverableLink", value)
-			if r.URL.RawPath == "" {
-				r.SetPathValue("downloadToken", value)
+			// Do not let ServeMux redirect a malformed path to a working URL
+			// or use its normalized token to revoke a link.
+			if direct && raw == clean && r.URL.RawPath == "" {
+				r.SetPathValue("deliverableLink", value)
 			}
 			r.URL.Path = deliverableLinkPrefix + "redacted"
 			r.URL.RawPath = ""

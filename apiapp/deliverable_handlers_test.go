@@ -102,6 +102,17 @@ func TestRemoteDeliverableLinkAuthorizesOnlyItsDownload(t *testing.T) {
 	remote(http.MethodGet, link.URL+"/extra", "", nil, http.StatusUnauthorized)
 	remote(http.MethodGet, link.URL+"%2Fextra", "", nil, http.StatusUnauthorized)
 	remote(http.MethodGet, fmt.Sprintf("%s%%%02X%s", deliverableLinkPrefix, link.Token[0], link.Token[1:]), "", nil, http.StatusUnauthorized)
+	for _, alias := range []string{
+		"/api//v1/deliverables/links/" + link.Token,
+		"/api/v1/./deliverables/links/" + link.Token,
+		"/api/v1/other/../deliverables/links/" + link.Token,
+		deliverableLinkPrefix + "/" + link.Token,
+		deliverableLinkPrefix + "%2F" + link.Token,
+	} {
+		remote(http.MethodGet, alias, "", nil, http.StatusUnauthorized)
+		remote(http.MethodGet, alias, apiKey, nil, http.StatusBadRequest)
+		remote(http.MethodDelete, alias, apiKey, nil, http.StatusBadRequest)
+	}
 	remote(http.MethodGet, deliverableLinkPrefix+link.ID, "", nil, http.StatusUnauthorized)
 	remote(http.MethodGet, deliverableLinkPrefix+strings.Repeat("A", 43), "", nil, http.StatusUnauthorized)
 	remote(http.MethodGet, link.URL, "", []byte("{"), http.StatusBadRequest)
