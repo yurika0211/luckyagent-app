@@ -5,6 +5,36 @@ remain outer wrappers. It preserves the server configuration schema. See the
 launcher `docs/API.md` for product routes and the API module's
 `docs/reliability.md` for transport limits and journal compatibility.
 
+## Deliverable downloads
+
+WebSocket and history attachments for direct regular files under the agent's
+`workspace/deliverables` include `file_id`, the stored filename including its
+extension. `file_name` remains the display name and may be shared by several
+files. Pass `file_id` as `deliverable` to `POST /api/v1/deliverables/links`
+and match it against `links[].deliverable` in `GET /api/v1/deliverables`.
+Uploads, nested files and external URLs do not identify staged deliverables.
+An existing channel-specific `file_id` on such an attachment is preserved.
+
+For each new share action the client can generate a UUID and send it as
+`Idempotency-Key` on the POST. Reuse that UUID when retrying an uncertain
+request. A successful creation consumes the key across concurrent requests,
+server restarts, expiry and revocation. A repeated key returns 409 and the
+client should check `GET /api/v1/deliverables`. Only the initial 201 response
+contains the raw token. A malformed or repeated header returns 400. Clients
+that omit the header continue to create a new link for each successful POST.
+
+The returned `url` is a bearer credential. A recipient can use the exact
+`GET /api/v1/deliverables/links/{token}` URL without a server API key.
+The download still passes through admission, rate limits and request checks.
+Revoked or expired links return 410. Listing, staging, bundling, creating and
+revoking links retain the normal API authentication policy. Revoke via
+`DELETE /api/v1/deliverables/links/{id}`.
+
+Share the URL over HTTPS and keep it private. The application masks the
+link path before request logging and tracing. Noncanonical link paths are
+rejected without redirecting to the token URL. Configure reverse proxies to
+redact the same path in their own logs.
+
 ## HTTP chat
 
 `POST /api/v1/chat/complete` asks the current chat provider once and returns

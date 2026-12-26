@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/yurika0211/lucky-agent/agent"
+	"github.com/yurika0211/luckyagent-app/appservice"
 	"github.com/yurika0211/luckyagent-runtime/gateway"
 	"github.com/yurika0211/luckyagent-runtime/provider"
 	"github.com/yurika0211/luckyagent-runtime/session"
@@ -59,6 +60,15 @@ func (s *Server) historyMessagesWithOptions(messages []provider.Message, include
 		item := sessionHistoryMessage{
 			Message:     message,
 			Attachments: append([]gateway.Attachment(nil), message.Attachments...),
+		}
+		// Preserve opaque IDs owned by uploads and other channels. Only
+		// project a stored filename for a confirmed local deliverable.
+		for i := range item.Attachments {
+			attachment := &item.Attachments[i]
+			id := appservice.DeliverableFileID(s.artifactHome(), attachment.FilePath)
+			if id != "" && (attachment.FileURL == "" || attachment.FileURL == s.artifactURLForPath(attachment.FilePath)) {
+				attachment.FileID = id
+			}
 		}
 		switch strings.ToLower(strings.TrimSpace(message.Role)) {
 		case "user":
@@ -388,11 +398,15 @@ func appendUniqueHistoryAttachments(attachments []gateway.Attachment, candidate 
 	return append(attachments, candidate)
 }
 
-func (s *Server) artifactRoots() []artifactRoot {
-	home := ""
+func (s *Server) artifactHome() string {
 	if s.agent != nil && s.agent.Config() != nil {
-		home = strings.TrimSpace(s.agent.Config().HomeDir())
+		return strings.TrimSpace(s.agent.Config().HomeDir())
 	}
+	return ""
+}
+
+func (s *Server) artifactRoots() []artifactRoot {
+	home := s.artifactHome()
 	if home == "" {
 		return nil
 	}
@@ -583,6 +597,7 @@ func (s *Server) attachmentForArtifact(path string, fallbackType gateway.Attachm
 	}
 	return gateway.Attachment{
 		Type:     typeValue,
+		FileID:   appservice.DeliverableFileID(s.artifactHome(), path),
 		FileURL:  fileURL,
 		FilePath: path,
 		FileName: filepath.Base(path),

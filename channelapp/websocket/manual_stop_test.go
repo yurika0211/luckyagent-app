@@ -69,6 +69,9 @@ func TestManualStopStaysHeldAcrossRestart(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("explicit continue did not run")
 	}
+	if !restarted.WaitSession("sess", 2*time.Second) {
+		t.Fatal("explicit continue did not finish")
+	}
 }
 
 func TestContinueStopsOnWorktreeConflict(t *testing.T) {
