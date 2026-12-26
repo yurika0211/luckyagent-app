@@ -489,18 +489,7 @@ func (s *Server) Start() error {
 	s.registerPluginManagementRoutes(mux)
 	s.registerConsoleRoutes(mux)
 
-	var handler http.Handler = mux
-
-	// 中间件链
-	handler = s.transportPolicy().Protect(handler)
-	if s.config.EnableCORS {
-		handler = s.corsMiddleware(handler)
-	}
-	if s.telemetryOn {
-		handler = telemetry.HTTPMiddleware(handler)
-	}
-	// 放在最外层，覆盖鉴权/限流/CORS 失败等所有请求路径。
-	handler = s.loggingMiddleware(handler)
+	handler := s.protectedHTTPHandler(mux)
 
 	ln, err := net.Listen("tcp", s.config.Addr)
 	if err != nil {

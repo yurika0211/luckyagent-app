@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,8 +15,144 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yurika0211/luckyagent-runtime/provider"
 	toolkit "github.com/yurika0211/luckyagent-tools"
 )
+
+func TestRemoteDeliverableLinkAuthorizesOnlyItsDownload(t *testing.T) {
+	workspace := setupWorkspaceAPIEnv(t)
+	src := filepath.Join(workspace, "report.txt")
+	if err := os.WriteFile(src, []byte("report-content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := toolkit.StageDeliverable(src, "shared.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultServerConfig()
+	const apiKey = "test-admin"
+	cfg.APIKeys = []string{apiKey}
+	s := New(newMinimalTestAgentAt(t, filepath.Dir(workspace)), cfg)
+	t.Cleanup(func() { _ = s.Stop() })
+	handler := newProtectedConsoleHandler(t, s)
+
+	// The client creates the link using the attachment from history. The
+	// display name and the ID without the extension are distinct values.
+	result, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := s.historyMessages([]provider.Message{
+		{Role: "tool", Name: "file_send", Content: string(result)},
+		{Role: "assistant", Content: "Ready."},
+	})
+	stored := filepath.Base(entry.FilePath)
+	for _, row := range history {
+		if len(row.Attachments) != 1 || row.Attachments[0].FileID != stored || row.Attachments[0].FileName != entry.FileName {
+			t.Fatalf("%s attachment = %+v, want %s with id %s", row.Role, row.Attachments, entry.FileName, stored)
+		}
+	}
+	body, err := json.Marshal(deliverableLinkRequest{Deliverable: history[1].Attachments[0].FileID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	remote := func(method, path, key string, body []byte, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := newLocalRequest(method, path, body)
+		req.Host, req.RemoteAddr = "computer.example", "192.0.2.15:54321"
+		if key != "" {
+			req.Header.Set("X-API-Key", key)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != want || rec.Header().Get("X-Request-ID") == "" {
+			t.Fatalf("%s returned %d, want %d with request ID, body=%s", method, rec.Code, want, rec.Body.String())
+		}
+		return rec
+	}
+	type temporaryLink struct {
+		ID, URL, Token string
+	}
+	create := func() temporaryLink {
+		t.Helper()
+		rec := remote(http.MethodPost, "/api/v1/deliverables/links", apiKey, body, http.StatusCreated)
+		var link temporaryLink
+		if err := json.Unmarshal(rec.Body.Bytes(), &link); err != nil || link.Token == "" || link.URL != deliverableLinkPrefix+link.Token {
+			t.Fatalf("invalid temporary link response: %v", err)
+		}
+		return link
+	}
+	link := create()
+	var list struct{ Links []deliverableLinkSummary }
+	rec := remote(http.MethodGet, "/api/v1/deliverables", apiKey, nil, http.StatusOK)
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || len(list.Links) != 1 || list.Links[0].Deliverable != stored {
+		t.Fatalf("listed links = %+v, want deliverable %s (err=%v)", list.Links, stored, err)
+	}
+	remote(http.MethodPost, "/api/v1/deliverables/links", "", body, http.StatusUnauthorized)
+	remote(http.MethodGet, "/api/v1/deliverables", "", nil, http.StatusUnauthorized)
+	remote(http.MethodGet, "/api/v1/deliverables", link.Token, nil, http.StatusForbidden)
+	remote(http.MethodDelete, link.URL, "", nil, http.StatusUnauthorized)
+	remote(http.MethodDelete, deliverableLinkPrefix+link.ID, "", nil, http.StatusUnauthorized)
+	remote(http.MethodHead, link.URL, "", nil, http.StatusUnauthorized)
+	remote(http.MethodPost, link.URL, "", nil, http.StatusUnauthorized)
+	remote(http.MethodGet, link.URL+"/extra", "", nil, http.StatusUnauthorized)
+	remote(http.MethodGet, link.URL+"%2Fextra", "", nil, http.StatusUnauthorized)
+	remote(http.MethodGet, fmt.Sprintf("%s%%%02X%s", deliverableLinkPrefix, link.Token[0], link.Token[1:]), "", nil, http.StatusUnauthorized)
+	remote(http.MethodGet, deliverableLinkPrefix+link.ID, "", nil, http.StatusUnauthorized)
+	remote(http.MethodGet, deliverableLinkPrefix+strings.Repeat("A", 43), "", nil, http.StatusUnauthorized)
+	remote(http.MethodGet, link.URL, "", []byte("{"), http.StatusBadRequest)
+	rec = remote(http.MethodGet, link.URL, "", nil, http.StatusOK)
+	if rec.Body.String() != "report-content" || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected shared download: %s, headers %v", rec.Body.String(), rec.Header())
+	}
+	remote(http.MethodDelete, deliverableLinkPrefix+link.ID, apiKey, nil, http.StatusOK)
+	remote(http.MethodGet, link.URL, "", nil, http.StatusGone)
+	second := create()
+	now := s.deliverableLinks.now
+	s.deliverableLinks.now = func() time.Time { return now().Add(24 * time.Hour) }
+	remote(http.MethodGet, second.URL, "", nil, http.StatusGone)
+	s.deliverableLinks.now = now
+
+	// A later file's display name might happen to match this stored name.
+	// Removing the original must never authorize that other file.
+	if _, err := toolkit.StageDeliverable(src, stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(entry.FilePath); err != nil {
+		t.Fatal(err)
+	}
+	remote(http.MethodGet, second.URL, "", nil, http.StatusNotFound)
+	if !strings.Contains(logs.String(), "http request completed") || strings.Contains(logs.String(), link.Token) || strings.Contains(logs.String(), second.Token) {
+		t.Fatal("missing request log or leaked download token")
+	}
+}
+
+func TestRemoteDeliverableLinkSharesTransportLimits(t *testing.T) {
+	workspace := setupWorkspaceAPIEnv(t)
+	cfg := DefaultServerConfig()
+	cfg.RateLimit = 1
+	s := New(newMinimalTestAgentAt(t, filepath.Dir(workspace)), cfg)
+	t.Cleanup(func() { _ = s.Stop() })
+	handler := newProtectedConsoleHandler(t, s)
+	stored := "download.txt"
+	writeDeliverableForTest(t, s.agent, "workspace/deliverables/"+stored)
+	_, token, err := s.deliverableLinks.create(stored, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{http.StatusOK, http.StatusTooManyRequests} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, deliverableLinkPrefix+token, nil)
+		handler.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("remote download returned %d, want %d", rec.Code, want)
+		}
+	}
+}
 
 func TestDeliverableHandlersStageLinksBundleAndSecurity(t *testing.T) {
 	workspace := setupWorkspaceAPIEnv(t)

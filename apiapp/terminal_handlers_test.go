@@ -50,7 +50,11 @@ func newBareTestServer(t *testing.T) *Server {
 
 func newMinimalTestAgent(t *testing.T) *agent.Agent {
 	t.Helper()
-	home := t.TempDir()
+	return newMinimalTestAgentAt(t, t.TempDir())
+}
+
+func newMinimalTestAgentAt(t *testing.T, home string) *agent.Agent {
+	t.Helper()
 	mgr, err := config.NewManagerWithDir(home)
 	if err != nil {
 		t.Fatalf("create config manager: %v", err)
@@ -72,7 +76,7 @@ func newProtectedConsoleHandler(t *testing.T, s *Server) http.Handler {
 	t.Helper()
 	mux := http.NewServeMux()
 	s.registerConsoleRoutes(mux)
-	return s.transportPolicy().Protect(mux)
+	return s.protectedHTTPHandler(mux)
 }
 
 func newLocalRequest(method, target string, body []byte) *http.Request {

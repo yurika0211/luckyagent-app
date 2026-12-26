@@ -26,6 +26,7 @@ import (
 
 const (
 	deliverableLinksFileName    = "deliverable_links.json"
+	deliverableLinkPrefix       = "/api/v1/deliverables/links/"
 	defaultDeliverableLinkTTL   = 900
 	minDeliverableLinkTTL       = 60
 	maxDeliverableLinkTTL       = 604800
@@ -256,7 +257,7 @@ func (s *Server) registerDeliverableRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/deliverables", s.handleDeliverables)
 	mux.HandleFunc("/api/v1/deliverables/stage", s.handleDeliverableStage)
 	mux.HandleFunc("/api/v1/deliverables/links", s.handleDeliverableLinks)
-	mux.HandleFunc("/api/v1/deliverables/links/", s.handleDeliverableLinkByToken)
+	mux.HandleFunc(deliverableLinkPrefix, s.handleDeliverableLinkByToken)
 	mux.HandleFunc("/api/v1/deliverables/bundle", s.handleDeliverablesBundle)
 }
 
@@ -378,13 +379,30 @@ func (s *Server) handleDeliverableLinks(w http.ResponseWriter, r *http.Request) 
 	s.sendJSON(w, http.StatusCreated, map[string]any{
 		"id":         rec.ID,
 		"token":      rawToken,
-		"url":        "/api/v1/deliverables/links/" + rawToken,
+		"url":        deliverableLinkPrefix + rawToken,
 		"expires_at": rec.ExpiresAt,
 	})
 }
 
+func validDeliverableToken(token string) bool {
+	if len(token) != base64.RawURLEncoding.EncodedLen(deliverableTokenBytes) {
+		return false
+	}
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(token)
+	return err == nil && len(decoded) == deliverableTokenBytes
+}
+
+func (s *Server) knownDeliverableToken(token string) bool {
+	store, err := s.ensureDeliverableLinkStore()
+	if err != nil {
+		return false
+	}
+	_, ok := store.lookupByToken(token)
+	return ok
+}
+
 func (s *Server) handleDeliverableLinkByToken(w http.ResponseWriter, r *http.Request) {
-	token := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v1/deliverables/links/"))
+	token := r.PathValue("deliverableLink")
 	if token == "" || strings.Contains(token, "/") || token == "." || token == ".." {
 		s.sendError(w, "invalid deliverable link token", http.StatusBadRequest, "")
 		return
@@ -417,6 +435,12 @@ func (s *Server) handleDeliverableLinkByToken(w http.ResponseWriter, r *http.Req
 			s.sendDeliverableError(w, err)
 			return
 		}
+		// Resolution also accepts display names. Never follow a fallback
+		// match to a different file after the original has been removed.
+		if filepath.Base(filePath) != rec.DeliverableName {
+			s.sendError(w, "deliverable not found", http.StatusNotFound, "")
+			return
+		}
 		info, err := os.Lstat(filePath)
 		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			s.sendError(w, "deliverable not found", http.StatusNotFound, "")
@@ -430,7 +454,9 @@ func (s *Server) handleDeliverableLinkByToken(w http.ResponseWriter, r *http.Req
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", downloadName))
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		http.ServeFile(w, r, filePath)
+		// Keep ServeFile on ResponseWriter.Write. The transport logger's
+		// optional ReadFrom recurses if the underlying writer lacks ReadFrom.
+		http.ServeFile(struct{ http.ResponseWriter }{w}, r, filePath)
 
 	case http.MethodDelete:
 		revoked, err := store.revoke(token)

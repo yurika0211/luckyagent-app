@@ -5,6 +5,26 @@ remain outer wrappers. It preserves the server configuration schema. See the
 launcher `docs/API.md` for product routes and the API module's
 `docs/reliability.md` for transport limits and journal compatibility.
 
+## Deliverable downloads
+
+WebSocket and history attachments for direct regular files under the agent's
+`workspace/deliverables` include `file_id`, the stored filename including its
+extension. `file_name` remains the display name and may be shared by several
+files. Pass `file_id` as `deliverable` to `POST /api/v1/deliverables/links`
+and match it against `links[].deliverable` in `GET /api/v1/deliverables`.
+Uploads, nested files and external URLs do not identify staged deliverables.
+
+The returned `url` is a bearer credential. A recipient can use the exact
+`GET /api/v1/deliverables/links/{token}` URL without a server API key.
+The download still passes through admission, rate limits and request checks.
+Revoked or expired links return 410. Listing, staging, bundling, creating and
+revoking links retain the normal API authentication policy. Revoke via
+`DELETE /api/v1/deliverables/links/{id}`.
+
+Share the URL over HTTPS and keep it private. The application masks the
+link path before request logging and tracing. Configure reverse proxies to
+redact the same path in their own logs.
+
 ## HTTP chat
 
 `POST /api/v1/chat/complete` asks the current chat provider once and returns
