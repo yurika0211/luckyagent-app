@@ -4,6 +4,7 @@ go 1.25.0
 
 require (
 	github.com/go-telegram-bot-api/telegram-bot-api/v5 v5.5.1
+	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/json-iterator/go v1.1.12
 	github.com/mattn/go-sqlite3 v1.14.42
@@ -11,7 +12,7 @@ require (
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.11.1
-	github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261225192458-25e08d9febff
+	github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261226035348-fc5e5581f557
 	github.com/yurika0211/luckyagent-orchestrator v0.1.4
 	github.com/yurika0211/luckyagent-plugins v0.1.0
 	github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261225185923-89af598f290e
@@ -23,7 +24,6 @@ require (
 
 require (
 	github.com/gin-gonic/gin v1.12.0 // indirect
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0 // indirect
 	github.com/jezek/xgb v1.3.1 // indirect
 	github.com/larksuite/oapi-sdk-go/v3 v3.11.0 // indirect
