@@ -83,9 +83,9 @@ func TestOrdinaryAttachmentsDoNotAdvertiseDeliverableIDs(t *testing.T) {
 			t.Fatalf("ordinary attachment %s = %s (%v)", rel, wire, err)
 		}
 	}
-	remote := h.attachmentsFromToolResult("file_send", `{"attachments":[{"file_url":"https://example.org/shared.txt","file_id":"forged.txt"}]}`)
-	if len(remote) != 1 || remote[0].FileID != "" {
-		t.Fatalf("external attachment supplied a deliverable ID: %+v", remote)
+	remote := h.attachmentsFromToolResult("file_send", `{"attachments":[{"file_url":"https://example.org/shared.txt","file_id":"remote-id"}]}`)
+	if len(remote) != 1 || remote[0].FileID != "remote-id" {
+		t.Fatalf("external attachment ID changed: %+v", remote)
 	}
 }
 

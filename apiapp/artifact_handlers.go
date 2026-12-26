@@ -61,13 +61,13 @@ func (s *Server) historyMessagesWithOptions(messages []provider.Message, include
 			Message:     message,
 			Attachments: append([]gateway.Attachment(nil), message.Attachments...),
 		}
-		// A persisted or client-supplied ID alone cannot identify a local
-		// deliverable. Check the path before reusing the attachment on a turn.
+		// Preserve opaque IDs owned by uploads and other channels. Only
+		// project a stored filename for a confirmed local deliverable.
 		for i := range item.Attachments {
 			attachment := &item.Attachments[i]
-			attachment.FileID = appservice.DeliverableFileID(s.artifactHome(), attachment.FilePath)
-			if attachment.FileID != "" && attachment.FileURL != "" && attachment.FileURL != s.artifactURLForPath(attachment.FilePath) {
-				attachment.FileID = ""
+			id := appservice.DeliverableFileID(s.artifactHome(), attachment.FilePath)
+			if id != "" && (attachment.FileURL == "" || attachment.FileURL == s.artifactURLForPath(attachment.FilePath)) {
+				attachment.FileID = id
 			}
 		}
 		switch strings.ToLower(strings.TrimSpace(message.Role)) {

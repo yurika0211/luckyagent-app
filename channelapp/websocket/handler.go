@@ -2262,6 +2262,7 @@ func normalizeRemoteAttachment(attachment gateway.Attachment, fallbackType gatew
 	if normalized.Type == "" {
 		normalized.Type = attachmentTypeForMIME(normalized.MimeType, fallbackType)
 	}
+	normalized.FileID = attachment.FileID
 	normalized.FileName = firstNonEmptyAttachmentString(attachment.FileName, normalized.FileName)
 	normalized.MimeType = firstNonEmptyAttachmentString(attachment.MimeType, normalized.MimeType)
 	normalized.FileSize = attachment.FileSize

@@ -22,18 +22,18 @@ func TestHistoryRechecksPersistedDeliverableIDs(t *testing.T) {
 	upload := writeDeliverableForTest(t, s.agent, "uploads/ab123.txt")
 	attachments := []gateway.Attachment{
 		{FilePath: stored, FileURL: s.artifactURLForPath(stored)},
-		{FilePath: upload, FileID: "forged.txt"},
-		{FilePath: stored, FileURL: "https://example.org/report", FileID: "forged.txt"},
-		{FileURL: s.artifactURLForPath(stored), FileID: "forged.txt"},
+		{FilePath: upload, FileID: "upload-id"},
+		{FilePath: stored, FileURL: "https://example.org/report", FileID: "remote-id"},
+		{FileURL: s.artifactURLForPath(stored)},
 	}
 	rows := s.historyMessages([]provider.Message{{Role: "assistant", Attachments: attachments}})
 	got := rows[0].Attachments
 	if len(got) != len(attachments) || got[0].FileID != "ab123.txt" || attachments[0].FileID != "" {
 		t.Fatalf("unexpected projected attachments: %+v", got)
 	}
-	for _, attachment := range got[1:] {
-		if attachment.FileID != "" {
-			t.Errorf("ordinary attachment gained a deliverable ID: %+v", attachment)
+	for i := 1; i < len(got); i++ {
+		if got[i].FileID != attachments[i].FileID {
+			t.Errorf("ordinary attachment ID changed: %+v", got[i])
 		}
 	}
 }
