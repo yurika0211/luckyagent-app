@@ -730,9 +730,11 @@ func TestHandleSessionCompactDryRun(t *testing.T) {
 func TestHandleSessionCompactLatestTrace(t *testing.T) {
 	a := createTestAgent(t)
 	s := New(a, DefaultServerConfig())
+	t.Cleanup(func() { _ = s.Stop() })
 
 	sess := a.Sessions().Ensure("compact-api-write")
 	seedCompactAPIHistory(sess)
+	before := sess.MessageCount()
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/compact-api-write/compact", bytes.NewReader([]byte(`{"force_local":true}`)))
 	w := httptest.NewRecorder()
@@ -741,22 +743,32 @@ func TestHandleSessionCompactLatestTrace(t *testing.T) {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
 
+	var written session.CompactTrace
+	if err := json.NewDecoder(w.Body).Decode(&written); err != nil {
+		t.Fatalf("decode compact response: %v", err)
+	}
+	if written.BoundaryID == "" || written.SummarySource != "local" ||
+		written.DroppedMessages <= 0 || written.RetainedMessages <= 0 ||
+		written.DroppedMessages+written.RetainedMessages != before {
+		t.Fatalf("unexpected compact result for %d messages: %+v", before, written)
+	}
+
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/sessions/compact-api-write/compact/latest", nil)
 	w = httptest.NewRecorder()
 	s.handleSessionByID(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
-	var resp map[string]any
+	var resp struct {
+		Trace session.CompactTrace `json:"trace"`
+	}
 	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	trace, ok := resp["trace"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected trace object, got %+v", resp)
-	}
-	if trace["summary_source"] != "local" || trace["dropped_messages"] != float64(2) {
-		t.Fatalf("unexpected compact trace: %+v", trace)
+	trace := resp.Trace
+	if trace.BoundaryID != written.BoundaryID || trace.SummarySource != written.SummarySource ||
+		trace.DroppedMessages != written.DroppedMessages || trace.RetainedMessages != written.RetainedMessages {
+		t.Fatalf("latest compact trace %+v disagrees with write %+v", trace, written)
 	}
 }
 
