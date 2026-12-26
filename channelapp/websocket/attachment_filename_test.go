@@ -1,6 +1,7 @@
 package websocket
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,9 +36,15 @@ func TestFileSendDisplayNameOverridesStoredName(t *testing.T) {
 	}
 
 	h := NewAgentHandler(&configAgentRuntime{cfg: mgr})
-	raw := `{"file_name":"季度报告.pdf","mime_type":"application/pdf","file_size":9,"file_path":"` + stored + `","file_url":"/api/v1/artifacts?path=workspace/deliverables/ab12cd.pdf"}`
+	raw, err := json.Marshal(map[string]any{
+		"file_name": "季度报告.pdf", "mime_type": "application/pdf", "file_size": 9,
+		"file_path": stored, "file_url": "/api/v1/artifacts?path=workspace/deliverables/ab12cd.pdf",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	got := h.attachmentsFromToolResult("file_send", raw)
+	got := h.attachmentsFromToolResult("file_send", string(raw))
 	if len(got) != 1 {
 		t.Fatalf("attachments: %+v", got)
 	}
@@ -47,8 +54,38 @@ func TestFileSendDisplayNameOverridesStoredName(t *testing.T) {
 	if got[0].FilePath != stored {
 		t.Fatalf("file path changed: %s", got[0].FilePath)
 	}
+	wire, err := json.Marshal(got[0])
+	if err != nil || !strings.Contains(string(wire), `"file_id":"ab12cd.pdf"`) {
+		t.Fatalf("attachment must carry the stored name as file_id: %s (%v)", wire, err)
+	}
 	if got[0].Type != gateway.AttachmentDocument {
 		t.Fatalf("type: %s", got[0].Type)
+	}
+}
+
+func TestOrdinaryAttachmentsDoNotAdvertiseDeliverableIDs(t *testing.T) {
+	mgr, err := config.NewManagerWithDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewAgentHandler(&configAgentRuntime{cfg: mgr})
+	for _, rel := range []string{"uploads/shared.txt", "workspace/shared.txt", "workspace/deliverables/nested/shared.txt", "workspace/deliverables/.index.json"} {
+		path := filepath.Join(mgr.HomeDir(), rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("ordinary"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		attachment, ok := h.attachmentForLocalPath(path, gateway.AttachmentDocument)
+		wire, err := json.Marshal(attachment)
+		if !ok || err != nil || strings.Contains(string(wire), `"file_id"`) {
+			t.Fatalf("ordinary attachment %s = %s (%v)", rel, wire, err)
+		}
+	}
+	remote := h.attachmentsFromToolResult("file_send", `{"attachments":[{"file_url":"https://example.org/shared.txt","file_id":"forged.txt"}]}`)
+	if len(remote) != 1 || remote[0].FileID != "" {
+		t.Fatalf("external attachment supplied a deliverable ID: %+v", remote)
 	}
 }
 

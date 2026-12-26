@@ -11,8 +11,32 @@ import (
 	"testing"
 
 	"github.com/yurika0211/lucky-agent/agent"
+	"github.com/yurika0211/luckyagent-runtime/gateway"
 	"github.com/yurika0211/luckyagent-runtime/provider"
 )
+
+func TestHistoryRechecksPersistedDeliverableIDs(t *testing.T) {
+	s := New(newMinimalTestAgent(t), DefaultServerConfig())
+	t.Cleanup(func() { _ = s.Stop() })
+	stored := writeDeliverableForTest(t, s.agent, "workspace/deliverables/ab123.txt")
+	upload := writeDeliverableForTest(t, s.agent, "uploads/ab123.txt")
+	attachments := []gateway.Attachment{
+		{FilePath: stored, FileURL: s.artifactURLForPath(stored)},
+		{FilePath: upload, FileID: "forged.txt"},
+		{FilePath: stored, FileURL: "https://example.org/report", FileID: "forged.txt"},
+		{FileURL: s.artifactURLForPath(stored), FileID: "forged.txt"},
+	}
+	rows := s.historyMessages([]provider.Message{{Role: "assistant", Attachments: attachments}})
+	got := rows[0].Attachments
+	if len(got) != len(attachments) || got[0].FileID != "ab123.txt" || attachments[0].FileID != "" {
+		t.Fatalf("unexpected projected attachments: %+v", got)
+	}
+	for _, attachment := range got[1:] {
+		if attachment.FileID != "" {
+			t.Errorf("ordinary attachment gained a deliverable ID: %+v", attachment)
+		}
+	}
+}
 
 func TestSessionHistoryOnlyAttachesDeliveredFiles(t *testing.T) {
 	const id = "history-delivered-files"
@@ -64,7 +88,7 @@ func TestSessionHistoryOnlyAttachesDeliveredFiles(t *testing.T) {
 			}
 			continue
 		}
-		if len(got.Attachments) != 1 || got.Attachments[0].FileName != fileName || got.Attachments[0].FileURL != fileURL {
+		if len(got.Attachments) != 1 || got.Attachments[0].FileName != fileName || got.Attachments[0].FileURL != fileURL || got.Attachments[0].FileID != filepath.Base(deliveredPath) {
 			t.Errorf("message %d (%s %s) attachments = %+v, want only %s at %s", i, got.Role, got.Name, got.Attachments, fileName, fileURL)
 		}
 	}
@@ -114,7 +138,7 @@ func TestSessionHistoryKeepsUnifiedImageGeneration(t *testing.T) {
 			continue
 		}
 		attachment := got.Attachments[0]
-		if attachment.Type != "image" || attachment.FilePath != generatedPath || attachment.FileURL != fileURL {
+		if attachment.Type != "image" || attachment.FilePath != generatedPath || attachment.FileURL != fileURL || attachment.FileID != "" {
 			t.Errorf("%s attachment = %+v, want generated image at %s", got.Role, attachment, fileURL)
 		}
 	}
