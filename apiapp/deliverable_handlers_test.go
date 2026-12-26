@@ -142,6 +142,92 @@ func TestRemoteDeliverableLinkAuthorizesOnlyItsDownload(t *testing.T) {
 	}
 }
 
+func TestDeliverableLinkIdempotencySurvivesConcurrentRequestsAndRestart(t *testing.T) {
+	workspace := setupWorkspaceAPIEnv(t)
+	home := filepath.Dir(workspace)
+	s := New(newMinimalTestAgentAt(t, home), DefaultServerConfig())
+	t.Cleanup(func() { _ = s.Stop() })
+	handler := newProtectedConsoleHandler(t, s)
+	path := writeDeliverableForTest(t, s.agent, "workspace/deliverables/report.txt")
+	const key = "6d20df0b-9b69-41d7-a060-d7a430a35d53"
+	post := func(keys ...string) *httptest.ResponseRecorder {
+		req := newLocalRequest(http.MethodPost, "/api/v1/deliverables/links", []byte(`{"deliverable":"report.txt"}`))
+		for _, value := range keys {
+			req.Header.Add("Idempotency-Key", value)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, keys := range [][]string{{""}, {"invalid"}, {key, key}} {
+		if rec := post(keys...); rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid idempotency header returned %d", rec.Code)
+		}
+	}
+
+	const attempts = 8
+	start := make(chan struct{})
+	replies := make(chan *httptest.ResponseRecorder, attempts)
+	for i := 0; i < attempts; i++ {
+		go func() {
+			<-start
+			replies <- post(key)
+		}()
+	}
+	close(start)
+	var created int
+	var link struct{ ID, Token string }
+	checkConflict := func(rec *httptest.ResponseRecorder) {
+		t.Helper()
+		body := rec.Body.String()
+		if rec.Code != http.StatusConflict || !strings.Contains(body, "GET /api/v1/deliverables") ||
+			strings.Contains(body, "token") || strings.Contains(body, deliverableLinkPrefix) {
+			t.Errorf("duplicate request must return a 409 directing the caller to the list, got %d", rec.Code)
+		}
+	}
+	for i := 0; i < attempts; i++ {
+		rec := <-replies
+		if rec.Code == http.StatusCreated {
+			created++
+			if err := json.Unmarshal(rec.Body.Bytes(), &link); err != nil || link.Token == "" {
+				t.Errorf("missing initial token: %v", err)
+			}
+		} else {
+			checkConflict(rec)
+		}
+	}
+	if created != 1 || len(s.deliverableLinks.list()) != 1 {
+		t.Fatalf("created %d links for a single request", created)
+	}
+	list := httptest.NewRecorder()
+	handler.ServeHTTP(list, newLocalRequest(http.MethodGet, "/api/v1/deliverables", nil))
+	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), key) || strings.Contains(list.Body.String(), link.Token) {
+		t.Fatal("listing exposed the request key or download token")
+	}
+	reloaded, err := openDeliverableLinkStore(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.deliverableLinks = reloaded
+	checkConflict(post(strings.ToUpper(key)))
+	if revoked, err := reloaded.revoke(link.ID); err != nil || !revoked {
+		t.Fatalf("revoke after restart: %v", err)
+	}
+	checkConflict(post(key))
+	for _, keys := range [][]string{{"9f01ec70-8976-45f6-9a1f-766b9c51d324"}, nil, nil} {
+		if rec := post(keys...); rec.Code != http.StatusCreated {
+			t.Fatalf("independent request returned %d", rec.Code)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	checkConflict(post(key))
+	if len(reloaded.list()) != 4 {
+		t.Fatalf("unexpected links after replays: %+v", reloaded.list())
+	}
+}
+
 func TestRemoteDeliverableLinkSharesTransportLimits(t *testing.T) {
 	workspace := setupWorkspaceAPIEnv(t)
 	cfg := DefaultServerConfig()
@@ -151,7 +237,7 @@ func TestRemoteDeliverableLinkSharesTransportLimits(t *testing.T) {
 	handler := newProtectedConsoleHandler(t, s)
 	stored := "download.txt"
 	writeDeliverableForTest(t, s.agent, "workspace/deliverables/"+stored)
-	_, token, err := s.deliverableLinks.create(stored, 60)
+	_, token, err := s.deliverableLinks.create(stored, 60, "")
 	if err != nil {
 		t.Fatal(err)
 	}

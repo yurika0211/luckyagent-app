@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	transport "github.com/yurika0211/luckyagent-api"
 	toolkit "github.com/yurika0211/luckyagent-tools"
 )
@@ -36,9 +37,12 @@ const (
 	defaultDeliverableListLimit = 200
 )
 
+var errLinkAlreadyCreated = errors.New("link request already completed, check the deliverables list")
+
 type deliverableLinkRecord struct {
 	ID              string    `json:"id"`
 	TokenHash       string    `json:"token_hash"`
+	IdempotencyKey  string    `json:"idempotency_key,omitempty"`
 	DeliverableName string    `json:"deliverable_name"`
 	ExpiresAt       time.Time `json:"expires_at"`
 	Revoked         bool      `json:"revoked"`
@@ -148,7 +152,22 @@ func (s *deliverableLinkStore) saveLocked() error {
 	return nil
 }
 
-func (s *deliverableLinkStore) create(deliverableName string, ttlSeconds int) (deliverableLinkRecord, string, error) {
+func (s *deliverableLinkStore) create(deliverable string, ttlSeconds int, key string) (deliverableLinkRecord, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A committed request remains consumed after expiry, revocation or
+	// deletion of the original file. Never persist a replayable token.
+	if key != "" {
+		for _, existing := range s.links {
+			if existing.IdempotencyKey == key {
+				return deliverableLinkRecord{}, "", errLinkAlreadyCreated
+			}
+		}
+	}
+	resolvedPath, _, err := toolkit.ResolveDeliverablePath(deliverable)
+	if err != nil {
+		return deliverableLinkRecord{}, "", err
+	}
 	tokenBytes := make([]byte, deliverableTokenBytes)
 	if _, err := rand.Read(tokenBytes); err != nil {
 		return deliverableLinkRecord{}, "", fmt.Errorf("generate token: %w", err)
@@ -163,14 +182,13 @@ func (s *deliverableLinkStore) create(deliverableName string, ttlSeconds int) (d
 	rec := deliverableLinkRecord{
 		ID:              "dl_" + hex.EncodeToString(idBytes),
 		TokenHash:       hashDeliverableToken(rawToken),
-		DeliverableName: deliverableName,
+		IdempotencyKey:  key,
+		DeliverableName: filepath.Base(resolvedPath),
 		ExpiresAt:       now.Add(time.Duration(ttlSeconds) * time.Second),
 		Revoked:         false,
 		CreatedAt:       now,
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.links = append(s.links, rec)
 	if err := s.saveLocked(); err != nil {
 		s.links = s.links[:len(s.links)-1]
@@ -364,16 +382,23 @@ func (s *Server) handleDeliverableLinks(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	resolvedPath, _, err := toolkit.ResolveDeliverablePath(deliverable)
-	if err != nil {
-		s.sendDeliverableError(w, err)
+	var key string
+	if values := r.Header.Values("Idempotency-Key"); len(values) != 0 {
+		id, err := uuid.Parse(values[0])
+		if len(values) != 1 || len(values[0]) != 36 || err != nil {
+			s.sendError(w, "Idempotency-Key must be a single UUID", http.StatusBadRequest, "")
+			return
+		}
+		key = id.String()
+	}
+
+	rec, rawToken, err := store.create(deliverable, ttl, key)
+	if errors.Is(err, errLinkAlreadyCreated) {
+		s.sendError(w, err.Error(), http.StatusConflict, "GET /api/v1/deliverables")
 		return
 	}
-	storedName := filepath.Base(resolvedPath)
-
-	rec, rawToken, err := store.create(storedName, ttl)
 	if err != nil {
-		s.sendError(w, "create deliverable link failed", http.StatusInternalServerError, err.Error())
+		s.sendDeliverableError(w, err)
 		return
 	}
 	s.sendJSON(w, http.StatusCreated, map[string]any{

@@ -13,6 +13,15 @@ extension. `file_name` remains the display name and may be shared by several
 files. Pass `file_id` as `deliverable` to `POST /api/v1/deliverables/links`
 and match it against `links[].deliverable` in `GET /api/v1/deliverables`.
 Uploads, nested files and external URLs do not identify staged deliverables.
+An existing channel-specific `file_id` on such an attachment is preserved.
+
+For each new share action the client can generate a UUID and send it as
+`Idempotency-Key` on the POST. Reuse that UUID when retrying an uncertain
+request. A successful creation consumes the key across concurrent requests,
+server restarts, expiry and revocation. A repeated key returns 409 and the
+client should check `GET /api/v1/deliverables`. Only the initial 201 response
+contains the raw token. A malformed or repeated header returns 400. Clients
+that omit the header continue to create a new link for each successful POST.
 
 The returned `url` is a bearer credential. A recipient can use the exact
 `GET /api/v1/deliverables/links/{token}` URL without a server API key.
