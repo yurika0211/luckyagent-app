@@ -718,6 +718,8 @@ func (h *Handler) configValue(key string) (string, bool) {
 		return valueOrUnset(cfg.MsgGateway.QQOfficial.AppID), true
 	case "msg_gateway.qqofficial.sandbox":
 		return strconv.FormatBool(cfg.MsgGateway.QQOfficial.Sandbox), true
+	case "msg_gateway.qqofficial.final_answer_only":
+		return strconv.FormatBool(cfg.MsgGateway.QQOfficial.FinalAnswerOnly), true
 	case "msg_gateway.napcat.listen_addr":
 		return valueOrUnset(cfg.MsgGateway.NapCat.ListenAddr), true
 	case "msg_gateway.napcat.path":
@@ -2606,6 +2608,9 @@ func (h *Handler) handleTurnChatEventStreamWithSender(chatCtx context.Context, m
 			}
 			switch evt.Type {
 			case turn.ChatEventThinking:
+				if h.qqofficialQuietStream() {
+					continue
+				}
 				if streamHealthy {
 					if err := stream.SetThinking(evt.Content); err != nil {
 						failStream(err)
@@ -2618,6 +2623,9 @@ func (h *Handler) handleTurnChatEventStreamWithSender(chatCtx context.Context, m
 					}
 				}
 			case turn.ChatEventToolCall:
+				if h.qqofficialQuietStream() {
+					continue
+				}
 				if streamHealthy {
 					if err := stream.SetToolCall(evt.Name, evt.Args); err != nil {
 						failStream(err)
@@ -2661,6 +2669,14 @@ func (h *Handler) handleTurnChatEventStreamWithSender(chatCtx context.Context, m
 
 func (h *Handler) napcatQuiet() bool {
 	return h != nil && h.platformName == "napcat" && !h.finalAnswerOnly
+}
+
+// qqofficialQuietStream 判断 qqofficial 渠道的流式路径是否应丢弃进度事件。
+// feishu 的 StreamSender 用 SetThinking/SetToolCall 更新同一张卡片，
+// 而 QQ 官方的 qqStreamSender 会把它们直接发成新的进度消息，所以只在
+// qqofficial 开启 FinalAnswerOnly 时跳过。
+func (h *Handler) qqofficialQuietStream() bool {
+	return h != nil && h.finalAnswerOnly && h.platformName == "qqofficial"
 }
 
 type napcatProgressFeedback interface {

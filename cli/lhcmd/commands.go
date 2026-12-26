@@ -398,6 +398,8 @@ func runConfigGet(cmd *cobra.Command, args []string) error {
 		fmt.Println(cfg.MsgGateway.QQOfficial.Proxy)
 	case "msg_gateway.qqofficial.sandbox":
 		fmt.Println(cfg.MsgGateway.QQOfficial.Sandbox)
+	case "msg_gateway.qqofficial.final_answer_only":
+		fmt.Println(cfg.MsgGateway.QQOfficial.FinalAnswerOnly)
 	case "msg_gateway.qqofficial.api_base_url":
 		fmt.Println(cfg.MsgGateway.QQOfficial.APIBaseURL)
 	case "msg_gateway.qqofficial.gateway_url":
@@ -1360,7 +1362,9 @@ func runMsgGatewayStart(cmd *cobra.Command, args []string) error {
 			ReconnectWait: cfg.MsgGateway.QQOfficial.ReconnectWait,
 			Intents:       append([]string(nil), cfg.MsgGateway.QQOfficial.Intents...),
 		})
-		handler := qqofficial.NewHandler(qqAdapter, a)
+		handler := qqofficial.NewHandlerWithOptions(qqAdapter, a, qqofficial.HandlerOptions{
+			FinalAnswerOnly: cfg.MsgGateway.QQOfficial.FinalAnswerOnly,
+		})
 		handler.SetDataDir(filepath.Join(a.Config().HomeDir(), "data", "qqofficial"))
 		qqAdapter.SetHandler(func(ctx context.Context, msg *gateway.Message) error {
 			return handler.HandleMessage(ctx, msg)

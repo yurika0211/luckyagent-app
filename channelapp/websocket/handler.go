@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/yurika0211/lucky-agent/agent"
+	"github.com/yurika0211/luckyagent-app/appservice"
 	"github.com/yurika0211/luckyagent-runtime/config"
 	"github.com/yurika0211/luckyagent-runtime/gateway"
 	luckycollector "github.com/yurika0211/luckyagent-runtime/gateway/collector"
@@ -2179,6 +2180,7 @@ func (h *AgentHandler) attachmentForLocalPath(path string, fallbackType gateway.
 		attachmentType := attachmentTypeForMIME(mimeType, fallbackType)
 		return gateway.Attachment{
 			Type:     attachmentType,
+			FileID:   appservice.DeliverableFileID(home, absPath),
 			FileURL:  "/api/v1/artifacts?path=" + url.QueryEscape(root.prefix+"/"+filepath.ToSlash(rel)),
 			FilePath: absPath,
 			FileName: filepath.Base(absPath),
