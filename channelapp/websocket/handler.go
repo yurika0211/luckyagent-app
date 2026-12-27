@@ -63,8 +63,11 @@ type queuedRun struct {
 	planned bool
 	// planning is true while an async PlanTaskRelation call is in flight.
 	planning bool
-	// dependsOn records the dependency IDs or task descriptions this run waits on.
-	dependsOn []string
+	// dependsOn holds IDs bound to the planner snapshot. An empty ID
+	// represents an unresolved prerequisite without a live producer.
+	dependsOn       []string
+	dependencyError string
+	ackPending      bool
 	// awaitResume is set only for work discovered after a process restart. It
 	// remains visible and queryable, but a reconnect or a new chat cannot start
 	// it without an explicit ResumeSession call.
@@ -96,6 +99,10 @@ type sessionRunner struct {
 	cancels       map[string]context.CancelFunc
 	cancelledRuns map[string]bool
 	planCancel    context.CancelFunc
+	planCtx       context.Context
+	failures      map[string]failedPrerequisite
+	failureOrder  []string
+	retiring      map[string]*queuedRun
 }
 
 func ensureRunnerMaps(runner *sessionRunner) {
@@ -125,13 +132,11 @@ type AgentHandler struct {
 	pending       map[string]context.CancelFunc // sessionID → cancel
 	done          map[string]chan struct{}      // sessionID → handler goroutine completion
 	runners       map[string]*sessionRunner
-	cancelledWork map[string][]string
 	store         *runStore
 	eventSink     func(string, *Message)
 	lucky         *luckycollector.Lucky
 	uiTrees       map[string]map[string]uiTreeEntry
 	charts        *chartLifecycle
-	taskWaits     map[string]string
 	pendingCharts map[string]pendingChartApply
 
 	recoveryMu      sync.Mutex
@@ -156,16 +161,15 @@ func NewAgentHandler(a agentRuntime) *AgentHandler {
 		chartRoot = filepath.Join(storeRoot, "charts")
 	}
 	return &AgentHandler{
-		agent:         a,
-		pending:       make(map[string]context.CancelFunc),
-		done:          make(map[string]chan struct{}),
-		runners:       make(map[string]*sessionRunner),
-		cancelledWork: map[string][]string{},
-		store:         newRunStore(storeRoot),
-		lucky:         luckycollector.NewLucky(),
-		uiTrees:       make(map[string]map[string]uiTreeEntry),
-		charts:        newChartLifecycle(chartRoot),
-		historyMus:    make(map[string]*sync.Mutex),
+		agent:      a,
+		pending:    make(map[string]context.CancelFunc),
+		done:       make(map[string]chan struct{}),
+		runners:    make(map[string]*sessionRunner),
+		store:      newRunStore(storeRoot),
+		lucky:      luckycollector.NewLucky(),
+		uiTrees:    make(map[string]map[string]uiTreeEntry),
+		charts:     newChartLifecycle(chartRoot),
+		historyMus: make(map[string]*sync.Mutex),
 	}
 }
 
@@ -215,15 +219,6 @@ func (h *AgentHandler) sessionHistoryMu(sessionID string) *sync.Mutex {
 	return mu
 }
 
-func (h *AgentHandler) clearTaskWaitsLocked(sessionID string) {
-	prefix := sessionID + "\n"
-	for k := range h.taskWaits {
-		if strings.HasPrefix(k, prefix) {
-			delete(h.taskWaits, k)
-		}
-	}
-}
-
 func (h *AgentHandler) isSessionDeleted(sessionID string, bound *session.Session) bool {
 	if bound != nil {
 		if _, err := bound.GetMessagesWithError(1); errors.Is(err, session.ErrSessionDeleted) {
@@ -255,180 +250,128 @@ func (h *AgentHandler) sessionExists(sessionID string) bool {
 }
 
 func (h *AgentHandler) taskCanRunParallel(sessionID, next string) bool {
-	parallel, _, _ := h.planTaskRelation(context.Background(), sessionID, next, nil)
+	parallel, _, _ := h.planTaskRelation(context.Background(), sessionID, &queuedRun{data: ChatData{Message: next}})
 	return parallel
 }
 
-func (h *AgentHandler) planTaskRelation(ctx context.Context, sessionID, next string, bound *session.Session) (bool, []string, string) {
+func (h *AgentHandler) planTaskRelation(ctx context.Context, sessionID string, current *queuedRun) (bool, []string, string) {
+	next, bound := current.data.Message, current.session
 	if h.isSessionDeleted(sessionID, bound) {
 		return false, nil, ""
 	}
 	h.mu.Lock()
 	runner := h.runners[sessionID]
-	if runner != nil && runner.cancelled {
+	if runner == nil || runner.cancelled {
 		h.mu.Unlock()
 		return false, nil, ""
 	}
 	var active []string
-	var activeIDs []string
-	if runner != nil {
-		seen := map[string]struct{}{}
-		add := func(run *queuedRun) {
-			if run == nil {
-				return
-			}
-			if run.id != "" {
-				activeIDs = append(activeIDs, run.id)
-			}
-			text := strings.TrimSpace(run.data.Message)
-			if text == "" {
-				return
-			}
-			if _, ok := seen[text]; ok {
-				return
-			}
-			seen[text] = struct{}{}
-			active = append(active, text)
+	ids := map[string]bool{}
+	byText := map[string][]string{}
+	var live []string
+	addLive := func(run *queuedRun) {
+		if run == nil || ids[run.id] {
+			return
 		}
-		add(runner.active)
-		for _, run := range runner.activeRuns {
-			add(run)
+		ids[run.id] = true
+		live = append(live, run.id)
+		text := strings.TrimSpace(run.data.Message)
+		if text == "" {
+			text = run.id
 		}
+		active = append(active, text)
+		byText[text] = append(byText[text], run.id)
 	}
-	cancelled := map[string]bool{}
-	if runner != nil {
-		for id, stopped := range runner.cancelledRuns {
-			if !stopped {
-				continue
-			}
-			// startNext records every live run as false. Only a run that is no
-			// longer executing counts as cancelled input for the planner.
-			if _, live := runner.activeRuns[id]; live {
-				continue
-			}
-			if runner.active != nil && runner.active.id == id {
-				continue
-			}
-			cancelled[id] = true
-			active = append(active, id)
-			for _, run := range append(append([]*queuedRun{}, runner.queue...), runner.active) {
-				if run != nil && run.id == id {
-					text := strings.TrimSpace(run.data.Message)
-					if text != "" {
-						cancelled[text] = true
-						active = append(active, text)
-					}
-				}
+	addLive(runner.active)
+	for _, run := range runner.activeRuns {
+		addLive(run)
+	}
+	// Only an earlier queue entry can be a prerequisite. Never make a
+	// message depend on itself or on a later submission.
+	for _, q := range runner.queue {
+		if q == current {
+			break
+		}
+		if q != nil {
+			ids[q.id] = true
+			if text := strings.TrimSpace(q.data.Message); text != "" && len(byText[text]) == 0 {
+				byText[text] = []string{q.id}
 			}
 		}
 	}
-	remembered := append([]string{}, h.cancelledWork[sessionID]...)
+	// A fresh attempt at exactly the same instruction is not a dependency
+	// on its own previous failure. A new live producer wins over older text.
+	for i := len(runner.failureOrder) - 1; i >= 0; i-- {
+		id := runner.failureOrder[i]
+		failure := runner.failures[id]
+		ids[id] = true
+		if failure.text == "" || failure.text == strings.TrimSpace(next) {
+			continue
+		}
+		active = append(active, id)
+		if len(byText[failure.text]) == 0 {
+			active = append(active, failure.text)
+			byText[failure.text] = []string{id}
+		}
+	}
 	h.mu.Unlock()
-	for _, item := range remembered {
-		active = append(active, item)
-		cancelled[item] = true
-	}
 	if len(active) == 0 {
 		return true, nil, ""
 	}
 	planner, ok := h.agent.(taskRelationPlanner)
 	if !ok || planner == nil {
-		// No planner means FIFO wait while active work runs; do not mark as
-		// explicitly dependency-blocked unless a planner named a dependency.
 		return false, nil, ""
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if ctx.Err() != nil || h.isSessionDeleted(sessionID, bound) {
+	if ctx.Err() != nil {
 		return false, nil, ""
 	}
-	planCtx, planCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer planCancel()
+	planCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
 	plan, err := planner.PlanTaskRelation(planCtx, active, next)
 	if ctx.Err() != nil || h.isSessionDeleted(sessionID, bound) {
 		return false, nil, ""
 	}
-	collectDeps := func() []string {
-		var deps []string
-		for _, dep := range plan.DependsOn {
-			if t := strings.TrimSpace(dep); t != "" {
-				deps = append(deps, t)
+	if err != nil || planCtx.Err() != nil {
+		// A timeout is a FIFO fallback, not an assertion that the next task
+		// depends on an arbitrary active or cancelled task.
+		return false, nil, ""
+	}
+	if plan.Parallel && len(plan.DependsOn) == 0 {
+		return true, nil, ""
+	}
+	var deps []string
+	for _, raw := range plan.DependsOn {
+		dep := strings.TrimSpace(raw)
+		if dep == "" {
+			continue
+		}
+		switch {
+		case ids[dep]:
+			deps = append(deps, dep)
+		case len(byText[dep]) != 0:
+			deps = append(deps, byText[dep]...)
+		default:
+			// Descriptive model output can be a paraphrase. Bind conservatively
+			// to the live snapshot instead of waiting on an unresolvable string.
+			deps = append(deps, live...)
+			if len(live) == 0 {
+				// No live producer is available. Do not blame an unrelated
+				// cancelled run for an unresolvable name. Run IDs are never empty.
+				deps = append(deps, "")
 			}
 		}
-		if len(deps) == 0 {
-			h.mu.Lock()
-			if r := h.runners[sessionID]; r != nil && r.active != nil {
-				if msg := strings.TrimSpace(r.active.data.Message); msg != "" {
-					deps = append(deps, msg)
-				} else if r.active.id != "" {
-					deps = append(deps, r.active.id)
-				}
-			}
-			h.mu.Unlock()
-		}
-		return deps
 	}
-	if err != nil || !plan.Parallel {
-		h.rememberTaskWait(sessionID, next, plan)
-		return false, collectDeps(), h.taskWaitMessage(sessionID, next)
-	}
-	for _, dep := range plan.DependsOn {
-		if cancelled[dep] || cancelled[strings.TrimSpace(dep)] {
-			h.rememberTaskWait(sessionID, next, plan)
-			return false, collectDeps(), h.taskWaitMessage(sessionID, next)
-		}
-	}
-	if len(plan.DependsOn) != 0 {
-		h.rememberTaskWait(sessionID, next, plan)
-		return false, collectDeps(), h.taskWaitMessage(sessionID, next)
-	}
-	return true, nil, ""
-}
-
-func (h *AgentHandler) rememberTaskWait(sessionID, next string, plan agent.TaskRelationPlan) {
-	if h == nil {
-		return
+	if len(deps) == 0 {
+		return false, nil, ""
 	}
 	reason := strings.TrimSpace(plan.Reason)
 	if reason == "" {
 		reason = "dependent work stays queued"
 	}
-	waiting := strings.Join(plan.DependsOn, ",")
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.taskWaits == nil {
-		h.taskWaits = map[string]string{}
-	}
-	if waiting == "" {
-		if runner := h.runners[sessionID]; runner != nil && runner.active != nil {
-			waiting = strings.TrimSpace(runner.active.data.Message)
-		}
-	}
-	if waiting == "" {
-		return
-	}
-	h.taskWaits[sessionID+"\n"+strings.TrimSpace(next)] = "waiting for " + waiting + ": " + reason
-}
-
-func (h *AgentHandler) taskWaitMessage(sessionID, next string) string {
-	if h == nil {
-		return ""
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.taskWaits[sessionID+"\n"+strings.TrimSpace(next)]
-}
-
-func (h *AgentHandler) takeTaskWait(sessionID, next string) string {
-	message := h.taskWaitMessage(sessionID, next)
-	if message == "" {
-		return ""
-	}
-	h.mu.Lock()
-	delete(h.taskWaits, sessionID+"\n"+strings.TrimSpace(next))
-	h.mu.Unlock()
-	return message
+	return false, deps, "waiting for " + strings.Join(plan.DependsOn, ",") + ": " + reason
 }
 
 // staleRunTTL is how long a queued or running websocket checkpoint may sit
@@ -1060,8 +1003,12 @@ func (h *AgentHandler) handleChat(client *Client, msg *Message) {
 			}
 		}
 	}
-	hasCancelled := len(runner.cancelledRuns) > 0 || len(h.cancelledWork[client.SessionID]) > 0
-	if !wasBusy && !hasCancelled {
+	if !runnerHasActive(runner) && h.done[client.SessionID] == nil {
+		h.done[client.SessionID] = make(chan struct{})
+	}
+	run.ackPending = true
+	hasFailure := len(runner.failures) > 0
+	if !wasBusy && !hasFailure {
 		run.planned = true
 		run.parallel = true
 		run.waiting = false
@@ -1076,6 +1023,9 @@ func (h *AgentHandler) handleChat(client *Client, msg *Message) {
 	queued.ParentID = run.parentID
 	queued.RunID = run.id
 	h.emit(client, client.SessionID, run.id, queued)
+	h.mu.Lock()
+	run.ackPending = false
+	h.mu.Unlock()
 	h.startNext(client.SessionID)
 }
 
@@ -1123,6 +1073,7 @@ func (h *AgentHandler) startNext(sessionID string) {
 		return
 	}
 	ensureRunnerMaps(runner)
+	failed := runner.retireDependencies()
 	for {
 		activeCount := runnerActiveCount(runner)
 		if maxConcurrent > 0 && activeCount >= maxConcurrent {
@@ -1131,11 +1082,11 @@ func (h *AgentHandler) startNext(sessionID string) {
 		busy := activeCount > 0
 		index := -1
 		for i, candidate := range runner.queue {
-			if candidate == nil || candidate.awaitResume || candidate.held {
+			if candidate == nil || candidate.awaitResume || candidate.held || candidate.planning || candidate.ackPending {
 				continue
 			}
 			if !candidate.planned {
-				if !busy && len(runner.cancelledRuns) == 0 && len(h.cancelledWork[sessionID]) == 0 {
+				if !busy && len(runner.failures) == 0 {
 					candidate.planned = true
 					candidate.parallel = true
 				} else {
@@ -1174,21 +1125,23 @@ func (h *AgentHandler) startNext(sessionID string) {
 		})
 	}
 	for _, candidate := range runner.queue {
-		if candidate != nil && !candidate.planned && !candidate.planning && !candidate.awaitResume && !candidate.held {
+		if candidate != nil && !candidate.ackPending && !runner.cancelled && !candidate.planned && !candidate.planning && !candidate.awaitResume && !candidate.held {
 			candidate.planning = true
 			toPlan = append(toPlan, candidate)
 		}
 	}
 	if len(toPlan) > 0 {
-		if runner.planCancel != nil {
-			runner.planCancel()
+		// Overlapping planning batches share the session lifetime. A new chat
+		// must not cancel a previous decision and strand its still-queued run.
+		if runner.planCtx == nil {
+			runner.planCtx, runner.planCancel = context.WithCancel(context.Background())
 		}
-		var pCancel context.CancelFunc
-		planCtx, pCancel = context.WithCancel(context.Background())
-		runner.planCancel = pCancel
+		planCtx = runner.planCtx
 	}
 	h.mu.Unlock()
-
+	for _, dependent := range failed {
+		h.finishDependency(sessionID, dependent)
+	}
 	for _, item := range toStart {
 		item := item
 		go func() {
@@ -1222,55 +1175,33 @@ func (h *AgentHandler) startNext(sessionID string) {
 }
 
 func (h *AgentHandler) planQueuedRuns(sessionID string, runs []*queuedRun, ctx context.Context) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	for _, run := range runs {
-		if ctx.Err() != nil || h.isSessionDeleted(sessionID, run.session) {
-			h.mu.Lock()
-			run.planning = false
-			h.mu.Unlock()
-			return
-		}
-		parallel, deps, waitMsg := h.planTaskRelation(ctx, sessionID, run.data.Message, run.session)
-		if ctx.Err() != nil || h.isSessionDeleted(sessionID, run.session) {
-			h.mu.Lock()
-			run.planning = false
-			h.mu.Unlock()
-			return
-		}
+		parallel, deps, waitMsg := h.planTaskRelation(ctx, sessionID, run)
 		h.mu.Lock()
 		runner := h.runners[sessionID]
-		stillQueued := false
-		if runner != nil && !runner.cancelled {
-			for _, q := range runner.queue {
-				if q == run {
-					stillQueued = true
-					break
-				}
-			}
-		}
-		run.planning = false
-		if !stillQueued {
+		if ctx.Err() != nil || runner == nil || !run.planning || h.runLocked(sessionID, run.id) != run {
 			h.mu.Unlock()
 			continue
 		}
-		run.planned = true
 		run.parallel = parallel
 		run.dependsOn = deps
-		run.waiting = !parallel && (len(deps) > 0 || waitMsg != "")
+		waiting, _ := runner.resolveDependencies(run)
 		h.mu.Unlock()
 
-		if !parallel && waitMsg != "" {
-			h.takeTaskWait(sessionID, run.data.Message)
-			status, _ := NewMessage(TypeStatus, sessionID, StatusData{
-				State:   "queued",
-				Message: waitMsg,
-			})
+		// Keep planning set while publishing the wait. A concurrently finishing
+		// prerequisite cannot release this run before its queued frame is stored.
+		if waiting && waitMsg != "" {
+			status, _ := NewMessage(TypeStatus, sessionID, StatusData{State: "queued", Message: waitMsg})
 			status.ParentID = run.parentID
-			status.RunID = run.id
 			h.emit(run.client, sessionID, run.id, status)
 		}
+		h.mu.Lock()
+		if ctx.Err() == nil && run.planning && h.runLocked(sessionID, run.id) == run {
+			run.planning = false
+			run.planned = true
+			run.waiting = len(deps) > 0
+		}
+		h.mu.Unlock()
 		h.startNext(sessionID)
 	}
 }
@@ -1288,12 +1219,6 @@ func (h *AgentHandler) finishRun(sessionID string, run *queuedRun, err error) {
 		return
 	}
 	wasCancelled := runner.cancelledRuns[run.id] || (runner.active == run && runner.cancelled)
-	if wasCancelled {
-		if h.cancelledWork == nil {
-			h.cancelledWork = map[string][]string{}
-		}
-		h.cancelledWork[sessionID] = append(h.cancelledWork[sessionID], run.id, strings.TrimSpace(run.data.Message))
-	}
 	persistErr := run.persistErr
 	h.mu.Unlock()
 	state := "completed"
@@ -1305,6 +1230,7 @@ func (h *AgentHandler) finishRun(sessionID string, run *queuedRun, err error) {
 		state = "error"
 	}
 	if updateErr := h.store.UpdateRun(sessionID, run.id, func(record *persistedRun) { record.State = state }); updateErr != nil {
+		state = "error"
 		h.failPersistence(run.client, sessionID, run.id, run.parentID, updateErr)
 	} else if persistErr == nil {
 		// The run record is already terminal. Losing this frame must not leave
@@ -1326,70 +1252,15 @@ func (h *AgentHandler) finishRun(sessionID string, run *queuedRun, err error) {
 			break
 		}
 	}
-	delete(h.taskWaits, sessionID+"\n"+strings.TrimSpace(run.data.Message))
 	if state == "completed" {
-		finishedID := run.id
-		finishedMsg := strings.TrimSpace(run.data.Message)
-		cancelledSet := make(map[string]bool, len(h.cancelledWork[sessionID])+len(runner.cancelledRuns))
-		for _, item := range h.cancelledWork[sessionID] {
-			if t := strings.TrimSpace(item); t != "" {
-				cancelledSet[t] = true
-			}
-		}
-		for id, stopped := range runner.cancelledRuns {
-			if stopped {
-				cancelledSet[id] = true
-			}
-		}
-		noActive := !runnerHasActive(runner)
-		for _, queued := range runner.queue {
-			if queued == nil || !queued.waiting {
-				continue
-			}
-			var remainingDeps []string
-			hasCancelledDep := false
-			for _, dep := range queued.dependsOn {
-				d := strings.TrimSpace(dep)
-				if d == "" {
-					continue
-				}
-				if d == finishedID || (finishedMsg != "" && d == finishedMsg) {
-					continue
-				}
-				if cancelledSet[d] {
-					hasCancelledDep = true
-				}
-				remainingDeps = append(remainingDeps, d)
-			}
-			queued.dependsOn = remainingDeps
-			if !hasCancelledDep && (len(remainingDeps) == 0 || noActive) {
-				queued.waiting = false
-				queued.dependsOn = nil
-				delete(h.taskWaits, sessionID+"\n"+strings.TrimSpace(queued.data.Message))
-			}
-		}
+		runner.completed(run)
+	} else {
+		runner.rememberFailure(run, state == "cancelled")
 	}
 	if !runnerHasActive(runner) {
 		delete(h.pending, sessionID)
 	}
-	sessionGone := !h.sessionExists(sessionID)
-	if len(runner.queue) == 0 && !runnerHasActive(runner) {
-		h.clearTaskWaitsLocked(sessionID)
-		if sessionGone {
-			delete(h.cancelledWork, sessionID)
-			delete(h.historyMus, sessionID)
-			delete(h.runners, sessionID)
-		}
-		if done := h.done[sessionID]; done != nil {
-			close(done)
-			delete(h.done, sessionID)
-		}
-	} else if runner.cancelled && !runnerHasActive(runner) {
-		if done := h.done[sessionID]; done != nil {
-			close(done)
-			delete(h.done, sessionID)
-		}
-	}
+	h.finishIdleRunnerLocked(sessionID, runner)
 	h.mu.Unlock()
 	h.settleChartApply(run.id, state)
 	h.startNext(sessionID)
@@ -1404,6 +1275,9 @@ func (h *AgentHandler) runLocked(sessionID, runID string) *queuedRun {
 	if runner := h.runners[sessionID]; runner != nil {
 		if runner.active != nil && runner.active.id == runID {
 			return runner.active
+		}
+		if run := runner.retiring[runID]; run != nil {
+			return run
 		}
 		if run := runner.activeRuns[runID]; run != nil {
 			return run
@@ -2367,6 +2241,10 @@ func (h *AgentHandler) cancelRun(client *Client, sessionID, runID, parentID stri
 	var cancel context.CancelFunc
 	if runner != nil {
 		ensureRunnerMaps(runner)
+		if runner.retiring[runID] != nil {
+			h.mu.Unlock()
+			return
+		}
 		if active := runner.activeRuns[runID]; active != nil {
 			target = active
 			cancel = runner.cancels[runID]
@@ -2380,6 +2258,7 @@ func (h *AgentHandler) cancelRun(client *Client, sessionID, runID, parentID stri
 			for _, queuedRun := range runner.queue {
 				if queuedRun != nil && queuedRun.id == runID && target == nil {
 					target = queuedRun
+					runner.rememberFailure(target, true)
 					queued = true
 					continue
 				}
@@ -2414,21 +2293,18 @@ func (h *AgentHandler) cancelRun(client *Client, sessionID, runID, parentID stri
 			h.failPersistence(target.client, sessionID, target.id, target.parentID, err)
 		}
 	}
-	if queued {
-		// finishRun only retires a started run. A queued target never entered
-		// activeRuns, so record the stop here for dependency planning.
-		h.mu.Lock()
-		if h.cancelledWork == nil {
-			h.cancelledWork = map[string][]string{}
-		}
-		h.cancelledWork[sessionID] = append(h.cancelledWork[sessionID], target.id, strings.TrimSpace(target.data.Message))
-		h.mu.Unlock()
-		h.emit(client, sessionID, target.id, terminalStatus(sessionID, target.parentID, target.id, "cancelled"))
-	}
+
 	status, _ := NewMessage(TypeStatus, sessionID, StatusData{State: "cancelled", Message: "cancelled"})
 	status.ParentID = target.parentID
 	status.RunID = target.id
 	h.emit(client, sessionID, target.id, status)
+	if queued {
+		h.mu.Lock()
+		h.finishIdleRunnerLocked(sessionID, runner)
+		h.mu.Unlock()
+	}
+	// Cancellation is authoritative even if the provider is still winding down.
+	h.startNext(sessionID)
 	logger.Info("run cancelled", "session", sessionID, "run_id", runID)
 }
 
@@ -2466,6 +2342,7 @@ func (h *AgentHandler) cancelSession(sessionID string) []*queuedRun {
 		if runner.planCancel != nil {
 			cancels = append(cancels, runner.planCancel)
 			runner.planCancel = nil
+			runner.planCtx = nil
 		}
 		kept := runner.queue[:0]
 		for _, run := range runner.queue {
@@ -2478,6 +2355,9 @@ func (h *AgentHandler) cancelSession(sessionID string) []*queuedRun {
 				kept = append(kept, run)
 			} else if run != nil {
 				queued = append(queued, run)
+				if exists {
+					runner.rememberFailure(run, true)
+				}
 			}
 		}
 		clear(runner.queue[len(kept):])
@@ -2489,15 +2369,13 @@ func (h *AgentHandler) cancelSession(sessionID string) []*queuedRun {
 	if !primaryChild {
 		delete(h.pending, sessionID)
 	}
-	h.clearTaskWaitsLocked(sessionID)
 	if !exists {
-		delete(h.cancelledWork, sessionID)
 		delete(h.historyMus, sessionID)
 		if !runnerHasActive(runner) {
 			delete(h.runners, sessionID)
 		}
 	}
-	if !runnerHasActive(runner) && (runner == nil || len(runner.queue) == 0) {
+	if !runnerHasActive(runner) && (runner == nil || len(runner.queue) == 0 && len(runner.retiring) == 0) {
 		if done := h.done[sessionID]; done != nil {
 			close(done)
 			delete(h.done, sessionID)
