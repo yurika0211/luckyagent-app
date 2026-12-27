@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +130,9 @@ func main() {
 }
 
 func startTestBackgroundTask(t *testing.T, command string) string {
+	return startScopedTerminal(t, "console-test", command)
+}
+func startScopedTerminal(t *testing.T, sessionID, command string) string {
 	t.Helper()
 	ensureTestShellInPath(t)
 	snap, err := sandbox.Prepare(sandbox.ModeDev, t.TempDir())
@@ -145,8 +149,9 @@ func startTestBackgroundTask(t *testing.T, command string) string {
 		"command":    command,
 		"background": true,
 	}, "", toolkit.ExecutionContext{
-		Context: context.Background(),
-		Sandbox: snap,
+		Context:   context.Background(),
+		SessionID: sessionID,
+		Sandbox:   snap,
 	})
 	if err != nil {
 		t.Fatalf("start background terminal: %v", err)
@@ -155,7 +160,7 @@ func startTestBackgroundTask(t *testing.T, command string) string {
 		if strings.HasPrefix(line, "task_id=") {
 			id := strings.TrimSpace(strings.TrimPrefix(line, "task_id="))
 			if id != "" {
-				t.Cleanup(func() { _ = toolkit.ShellBackgroundKill(id) })
+				t.Cleanup(func() { _ = toolkit.TerminalSession(sessionID).Kill(id) })
 				return id
 			}
 		}
@@ -178,7 +183,7 @@ func TestTerminalHandlersAuthAndLifecycle(t *testing.T) {
 
 	// Empty or existing list succeeds for local caller.
 	listRec := httptest.NewRecorder()
-	handler.ServeHTTP(listRec, newLocalRequest(http.MethodGet, "/api/v1/terminal/tasks", nil))
+	handler.ServeHTTP(listRec, terminalRequest(http.MethodGet, "/api/v1/terminal/tasks", nil))
 	if listRec.Code != http.StatusOK {
 		t.Fatalf("list status = %d, body=%s", listRec.Code, listRec.Body.String())
 	}
@@ -195,7 +200,7 @@ func TestTerminalHandlersAuthAndLifecycle(t *testing.T) {
 
 	// Verify task appears in GET /api/v1/terminal/tasks.
 	listRec2 := httptest.NewRecorder()
-	handler.ServeHTTP(listRec2, newLocalRequest(http.MethodGet, "/api/v1/terminal/tasks", nil))
+	handler.ServeHTTP(listRec2, terminalRequest(http.MethodGet, "/api/v1/terminal/tasks", nil))
 	if listRec2.Code != http.StatusOK {
 		t.Fatalf("list2 status = %d", listRec2.Code)
 	}
@@ -206,7 +211,7 @@ func TestTerminalHandlersAuthAndLifecycle(t *testing.T) {
 	// Write input via POST /api/v1/terminal/tasks/{id}/input.
 	inputBody, _ := json.Marshal(map[string]any{"input": "hello-console\n", "eof": true})
 	inputRec := httptest.NewRecorder()
-	handler.ServeHTTP(inputRec, newLocalRequest(http.MethodPost, "/api/v1/terminal/tasks/"+taskID+"/input", inputBody))
+	handler.ServeHTTP(inputRec, terminalRequest(http.MethodPost, "/api/v1/terminal/tasks/"+taskID+"/input", inputBody))
 	if inputRec.Code != http.StatusOK {
 		t.Fatalf("input status = %d, body=%s", inputRec.Code, inputRec.Body.String())
 	}
@@ -216,7 +221,7 @@ func TestTerminalHandlersAuthAndLifecycle(t *testing.T) {
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		outRec := httptest.NewRecorder()
-		handler.ServeHTTP(outRec, newLocalRequest(http.MethodGet, "/api/v1/terminal/tasks/"+taskID+"/output?offset=0&limit=32768", nil))
+		handler.ServeHTTP(outRec, terminalRequest(http.MethodGet, "/api/v1/terminal/tasks/"+taskID+"/output?offset=0&limit=32768", nil))
 		if outRec.Code != http.StatusOK {
 			t.Fatalf("output status = %d, body=%s", outRec.Code, outRec.Body.String())
 		}
@@ -234,7 +239,7 @@ func TestTerminalHandlersAuthAndLifecycle(t *testing.T) {
 
 	// Kill task via POST /api/v1/terminal/tasks/{id}/kill.
 	killRec := httptest.NewRecorder()
-	handler.ServeHTTP(killRec, newLocalRequest(http.MethodPost, "/api/v1/terminal/tasks/"+taskID+"/kill", nil))
+	handler.ServeHTTP(killRec, terminalRequest(http.MethodPost, "/api/v1/terminal/tasks/"+taskID+"/kill", nil))
 	if killRec.Code != http.StatusOK {
 		t.Fatalf("kill status = %d, body=%s", killRec.Code, killRec.Body.String())
 	}
@@ -273,7 +278,7 @@ func TestTerminalHandlersValidationAndErrors(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, newLocalRequest(tc.method, tc.path, tc.body))
+			handler.ServeHTTP(rec, terminalRequest(tc.method, tc.path, tc.body))
 			if rec.Code != tc.want {
 				t.Fatalf("%s %s: got %d (%s), want %d", tc.method, tc.path, rec.Code, rec.Body.String(), tc.want)
 			}
@@ -283,4 +288,60 @@ func TestTerminalHandlersValidationAndErrors(t *testing.T) {
 
 func unauthRecResultFix(r *http.Request) *http.Request {
 	return r
+}
+
+func terminalRequest(method, target string, body []byte) *http.Request {
+	r := newLocalRequest(method, target, body)
+	q := r.URL.Query()
+	q.Set("session_id", "console-test")
+	r.URL.RawQuery = q.Encode()
+	return r
+}
+
+func TestTerminalSessionsAndReconnect(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX commands")
+	}
+	s := newBareTestServer(t)
+	h := newProtectedConsoleHandler(t, s)
+	id := startScopedTerminal(t, "alpha", "printf 'line-one'; read line; printf 'line-two'; exit 13")
+	other := startScopedTerminal(t, "beta", "sleep 30")
+	request := func(method, path string, body []byte, code int) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, newLocalRequest(method, "/api/v1/terminal/tasks"+path, body))
+		if rec.Code != code {
+			t.Fatalf("%s => %d %s", path, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	request("GET", "", nil, 400)
+	request("GET", "?session_id=alpha&session_id=beta", nil, 400)
+	list := request("GET", "?session_id=alpha", nil, 200)
+	if strings.Contains(list, other) || !strings.Contains(list, id) || strings.Contains(list, "printf") {
+		t.Fatal(list)
+	}
+	base := "/" + id + "/"
+	request("GET", base+"output?session_id=beta", nil, 404)
+	request("POST", base+"input?session_id=beta", []byte("{\"eof\":true}"), 404)
+	request("POST", base+"kill?session_id=beta", nil, 404)
+	request("POST", base+"input?session_id=alpha", []byte("{\"eof\":true}"), 200)
+	done, _, err := toolkit.TerminalSession("alpha").Watch(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("command hung")
+	}
+	for i, want := range []string{"line-one", "line-two", ""} {
+		h = newProtectedConsoleHandler(t, s)
+		result := request("GET", base+"output?session_id=alpha&limit=8&offset="+strconv.Itoa(i*8), nil, 200)
+		var page toolkit.ShellBackgroundOutputChunk
+		if json.Unmarshal([]byte(result), &page) != nil || page.Chunk != want || page.ExitCode == nil || *page.ExitCode != 13 || page.NextOffset != int64(i*8+len(want)) {
+			t.Fatal(result)
+		}
+	}
+	request("POST", base+"kill?session_id=alpha", nil, 409)
 }

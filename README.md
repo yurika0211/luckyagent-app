@@ -71,3 +71,7 @@ GOWORK=off go vet ./...
 Build the shipped executable from the LuckyAgent launcher repository with
 `GOWORK=off go build -o lh ./cmd/la`. This application module provides the command
 implementation, not another copy of the launcher.
+
+### Background terminal console
+
+The protected management routes under `/api/v1/terminal/tasks` require the native client's current `session_id` query parameter. This scopes the existing management authority, not a standalone credential. A missing session is rejected, an unknown or foreign task returns 404. Lists omit commands and working directories. GET `/{id}/output?session_id=…&offset=0&limit=8192` returns state, exit_code when known, chunk, offset, next_offset and total_bytes. Resume at the byte cursor, check for gaps and request at most 32 KiB per page. POST input and kill keep the existing authorization and native confirmation rules. Clients must update together with this handler.
