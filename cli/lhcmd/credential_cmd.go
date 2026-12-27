@@ -5,9 +5,11 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 
 	"golang.org/x/term"
 
+	"github.com/yurika0211/luckyagent-runtime/config"
 	"github.com/yurika0211/luckyagent-runtime/credentials"
 )
 
@@ -99,4 +101,39 @@ func clearBytes(value []byte) {
 	for i := range value {
 		value[i] = 0
 	}
+}
+
+func runCredentialLogin(ctx context.Context, id string) error {
+	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stderr.Fd())) {
+		return fmt.Errorf("OAuth login requires an interactive terminal")
+	}
+	if _, err := credentials.ValidateID(id); err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stderr, "仅提交自己确认的公开客户端 JSON。recipe 字段可经审批检索。请核对服务商和最小授权范围，成功后替换同名凭据。不要输入令牌或客户端密钥。")
+	input, err := readCredentialValue()
+	if err != nil {
+		return err
+	}
+	defer clearBytes(input)
+	mgr, err := config.NewManager()
+	if err != nil {
+		return err
+	}
+	store, err := credentials.NewStore(mgr.HomeDir())
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
+	defer stop()
+	err = store.AuthorizeHTTP(ctx, id, input, func(link string) error {
+		_, err := fmt.Fprintln(os.Stderr, "请在本机浏览器打开以下一次性链接。不要转发。三分钟后过期，按 Ctrl+C 取消。\n"+link)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stderr, "OAuth 授权完成，凭据已加密保存。")
+	return nil
 }
