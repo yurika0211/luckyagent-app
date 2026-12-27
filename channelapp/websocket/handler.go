@@ -2435,17 +2435,21 @@ func (h *AgentHandler) cancelRun(client *Client, sessionID, runID, parentID stri
 func (h *AgentHandler) cancelSession(sessionID string) []*queuedRun {
 	h.mu.Lock()
 	runner := h.runners[sessionID]
+	// pending and runner.cancel are aliases of the primary run, which
+	// may itself be a child after a prior primary finished.
+	exists := h.sessionExists(sessionID)
+	primaryChild := exists && runner != nil && runner.active != nil && runner.active.child
 	var cancels []context.CancelFunc
 	var queued []*queuedRun
 	var cancelled []*queuedRun
 	if runner != nil {
 		ensureRunnerMaps(runner)
-		runner.cancelled = true
-		if runner.active != nil {
+		runner.cancelled = !primaryChild
+		if runner.active != nil && !primaryChild {
 			cancelled = append(cancelled, runner.active)
 		}
 		for id, active := range runner.activeRuns {
-			if active != nil && active.child {
+			if exists && active != nil && active.child {
 				continue
 			}
 			if active != runner.active {
@@ -2456,22 +2460,37 @@ func (h *AgentHandler) cancelSession(sessionID string) []*queuedRun {
 				cancels = append(cancels, cancel)
 			}
 		}
-		if runner.cancel != nil {
+		if runner.cancel != nil && !primaryChild {
 			cancels = append(cancels, runner.cancel)
 		}
 		if runner.planCancel != nil {
 			cancels = append(cancels, runner.planCancel)
 			runner.planCancel = nil
 		}
-		queued = append(queued, runner.queue...)
-		runner.queue = nil
+		kept := runner.queue[:0]
+		for _, run := range runner.queue {
+			if exists && run != nil && run.child {
+				// A result handoff waits for the main run to finish. The
+				// cancelled foreground planner cannot release it afterwards.
+				run.planned = true
+				run.parallel = false
+				run.planning = false
+				kept = append(kept, run)
+			} else if run != nil {
+				queued = append(queued, run)
+			}
+		}
+		clear(runner.queue[len(kept):])
+		runner.queue = kept
 	}
-	if cancel := h.pending[sessionID]; cancel != nil {
+	if cancel := h.pending[sessionID]; cancel != nil && !primaryChild {
 		cancels = append(cancels, cancel)
 	}
-	delete(h.pending, sessionID)
+	if !primaryChild {
+		delete(h.pending, sessionID)
+	}
 	h.clearTaskWaitsLocked(sessionID)
-	if !h.sessionExists(sessionID) {
+	if !exists {
 		delete(h.cancelledWork, sessionID)
 		delete(h.historyMus, sessionID)
 		if !runnerHasActive(runner) {

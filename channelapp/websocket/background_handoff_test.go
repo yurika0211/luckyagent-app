@@ -255,3 +255,40 @@ func TestLateHandoffDoesNotRecreateDeletedSession(t *testing.T) {
 		t.Fatal("deleted session exists after late completion")
 	}
 }
+
+func TestMainStopPreservesPrimaryAndQueuedChildren(t *testing.T) {
+	mgr, err := session.NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.Ensure("owner")
+	h := NewAgentHandler(&stubAgentRuntime{sessions: mgr, tools: tool.NewRegistry()})
+	mainCtx, mainCancel := context.WithCancel(context.Background())
+	defer mainCancel()
+	childCtx, childCancel := context.WithCancel(context.Background())
+	defer childCancel()
+	child := &queuedRun{id: "child", child: true}
+	queued := &queuedRun{id: "waiting", child: true, planned: true}
+	main := &queuedRun{id: "main"}
+	for _, run := range []*queuedRun{child, queued, main} {
+		if _, _, err := h.store.CreateRun(persistedRun{ID: run.id, SessionID: "owner", State: "queued"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner := &sessionRunner{active: child, cancel: childCancel, activeRuns: map[string]*queuedRun{"child": child, "main": main}, cancels: map[string]context.CancelFunc{"child": childCancel, "main": mainCancel}, queue: []*queuedRun{queued}}
+	h.runners["owner"] = runner
+	h.pending["owner"] = childCancel
+	h.CancelSession("owner")
+	if mainCtx.Err() == nil || childCtx.Err() != nil || runner.cancelled {
+		t.Errorf("main=%v child=%v runner.cancelled=%t", mainCtx.Err(), childCtx.Err(), runner.cancelled)
+	}
+	if len(runner.queue) != 1 || runner.queue[0] != queued {
+		t.Error("queued child discarded")
+	}
+	for _, id := range []string{"child", "waiting"} {
+		record, ok, err := h.store.GetRun("owner", id)
+		if !ok || err != nil || record.State == "cancelled" {
+			t.Errorf("child %s cancelled on disk", id)
+		}
+	}
+}
