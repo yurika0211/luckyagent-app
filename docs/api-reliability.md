@@ -165,3 +165,9 @@ execution. An authorized client explicitly resumes one task with
 body. The endpoint returns `202` when a recovered task is released and `409`
 when no task is waiting. New messages may run while an old recovered task waits;
 the recovered task keeps its original run id and session binding.
+
+## Stopping a foreground session
+
+A session stop preserves active and queued child handoffs, even when a child
+occupies the primary runner slot. Targeted stops continue to address one run
+by ID. Deleted sessions do not retain queued child work.
