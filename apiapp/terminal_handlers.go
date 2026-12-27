@@ -24,12 +24,32 @@ func (s *Server) registerTerminalRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/terminal/tasks/", s.handleTerminalTaskAction)
 }
 
+// These routes stay behind protectedHTTPHandler. Only the authenticated
+// management client selects a session, never widget or tool arguments.
+func (s *Server) terminalSession(w http.ResponseWriter, r *http.Request) (toolkit.TerminalSession, bool) {
+	values := r.URL.Query()["session_id"]
+	if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
+		s.sendError(w, "session_id required", http.StatusBadRequest, "")
+		return "", false
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	return toolkit.TerminalSession(values[0]), true
+}
+
 func (s *Server) handleTerminalTasks(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		s.sendError(w, "method not allowed", http.StatusMethodNotAllowed, "")
 		return
 	}
-	tasks := toolkit.ShellBackgroundList()
+	session, ok := s.terminalSession(w, r)
+	if !ok {
+		return
+	}
+	tasks := session.List()
+	for i := range tasks {
+		tasks[i].Command = ""
+		tasks[i].Workdir = ""
+	}
 	if tasks == nil {
 		tasks = []toolkit.ShellBackgroundTaskSummary{}
 	}
@@ -74,9 +94,13 @@ func (s *Server) handleTerminalTaskAction(w http.ResponseWriter, r *http.Request
 				s.sendError(w, "invalid limit", http.StatusBadRequest, "limit must be a positive integer")
 				return
 			}
-			limit = parsed
+			limit = min(parsed, defaultTerminalOutputLimit)
 		}
-		chunk, err := toolkit.ShellBackgroundOutput(id, offset, limit)
+		session, ok := s.terminalSession(w, r)
+		if !ok {
+			return
+		}
+		chunk, err := session.Output(id, offset, limit)
 		if err != nil {
 			s.sendTerminalError(w, err)
 			return
@@ -97,7 +121,11 @@ func (s *Server) handleTerminalTaskAction(w http.ResponseWriter, r *http.Request
 			s.sendError(w, "input or eof=true is required", http.StatusBadRequest, "")
 			return
 		}
-		written, err := toolkit.ShellBackgroundWriteInput(id, req.Input, req.EOF)
+		session, ok := s.terminalSession(w, r)
+		if !ok {
+			return
+		}
+		written, err := session.WriteInput(id, req.Input, req.EOF)
 		if err != nil {
 			s.sendTerminalError(w, err)
 			return
@@ -113,7 +141,11 @@ func (s *Server) handleTerminalTaskAction(w http.ResponseWriter, r *http.Request
 			s.sendError(w, "method not allowed", http.StatusMethodNotAllowed, "")
 			return
 		}
-		if err := toolkit.ShellBackgroundKill(id); err != nil {
+		session, ok := s.terminalSession(w, r)
+		if !ok {
+			return
+		}
+		if err := session.Kill(id); err != nil {
 			s.sendTerminalError(w, err)
 			return
 		}
