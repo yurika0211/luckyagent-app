@@ -12,6 +12,9 @@ import (
 )
 
 func runCredentialAdd(cmdArgs credentialCommandArgs) error {
+	if cmdArgs.kind == "managed_http" {
+		fmt.Fprintln(os.Stderr, "仅输入可信的 managed_http JSON。提交即确认 recipe 字段可跨会话按审批检索，请勿包含敏感路径或查询参数。")
+	}
 	value, err := readCredentialValue()
 	if err != nil {
 		return err
@@ -23,7 +26,7 @@ func runCredentialAdd(cmdArgs credentialCommandArgs) error {
 		return err
 	}
 	defer store.Close()
-	if err := store.PutBytes(context.Background(), cmdArgs.id, cmdArgs.kind, cmdArgs.scope, value); err != nil {
+	if err := store.PutConfirmed(context.Background(), cmdArgs.id, cmdArgs.kind, cmdArgs.scope, value); err != nil {
 		return err
 	}
 	fmt.Printf("凭据已保存: %s\n", cmdArgs.id)
@@ -44,9 +47,9 @@ func runCredentialList(homeDir string) error {
 		fmt.Println("暂无凭据")
 		return nil
 	}
-	fmt.Printf("%-24s %-18s %-14s %s\n", "ID", "KIND", "SCOPE", "UPDATED")
+	fmt.Printf("%-24s %-18s %-14s %-14s %s\n", "ID", "KIND", "SCOPE", "STATE", "UPDATED")
 	for _, item := range items {
-		fmt.Printf("%-24s %-18s %-14s %s\n", item.ID, item.Kind, item.Scope, item.UpdatedAt.Local().Format("2006-01-02 15:04:05"))
+		fmt.Printf("%-24s %-18s %-14s %-14s %s\n", item.ID, item.Kind, item.Scope, item.State, item.UpdatedAt.Local().Format("2006-01-02 15:04:05"))
 	}
 	return nil
 }

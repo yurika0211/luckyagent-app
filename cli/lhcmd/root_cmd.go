@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/yurika0211/luckyagent-runtime/config"
+	"github.com/yurika0211/luckyagent-runtime/credentials"
 	"github.com/yurika0211/luckyagent-runtime/logger"
 )
 
@@ -151,7 +152,7 @@ func newRootCmd() *cobra.Command {
 			return runCredentialAdd(credentialCommandArgs{homeDir: mgr.HomeDir(), id: args[0], kind: kind, scope: scope})
 		},
 	}
-	credentialAddCmd.Flags().String("kind", "generic", "凭据类型")
+	credentialAddCmd.Flags().String("kind", "generic", "凭据类型，managed_http 使用隐藏 JSON 导入可复用模板和 OAuth 或 API 凭据")
 	credentialAddCmd.Flags().String("scope", "default", "配置域")
 	credentialListCmd := &cobra.Command{
 		Use:   "list",
@@ -177,7 +178,19 @@ func newRootCmd() *cobra.Command {
 			return runCredentialRemove(mgr.HomeDir(), args[0])
 		},
 	}
-	credentialCmd.AddCommand(credentialAddCmd, credentialListCmd, credentialRemoveCmd)
+	revokeCmd := &cobra.Command{Use: "revoke <id>", Short: "在本机停用 managed_http 凭据，远端授权需在服务商处撤销", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		mgr, err := config.NewManager()
+		if err != nil {
+			return err
+		}
+		store, err := credentials.NewStore(mgr.HomeDir())
+		if err != nil {
+			return err
+		}
+		defer store.Close()
+		return store.RevokeHTTP(cmd.Context(), args[0])
+	}}
+	credentialCmd.AddCommand(revokeCmd, credentialAddCmd, credentialListCmd, credentialRemoveCmd)
 
 	diagCmd := &cobra.Command{Use: "diag", Aliases: []string{"d"}, Short: "查看运行诊断信息"}
 	diagTimeoutCmd := &cobra.Command{
