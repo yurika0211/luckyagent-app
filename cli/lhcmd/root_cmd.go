@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/yurika0211/luckyagent-runtime/config"
+	"github.com/yurika0211/luckyagent-runtime/credentials"
 	"github.com/yurika0211/luckyagent-runtime/logger"
 )
 
@@ -151,7 +152,7 @@ func newRootCmd() *cobra.Command {
 			return runCredentialAdd(credentialCommandArgs{homeDir: mgr.HomeDir(), id: args[0], kind: kind, scope: scope})
 		},
 	}
-	credentialAddCmd.Flags().String("kind", "generic", "凭据类型")
+	credentialAddCmd.Flags().String("kind", "generic", "凭据类型，managed_http 使用隐藏 JSON 导入可复用模板和 OAuth 或 API 凭据")
 	credentialAddCmd.Flags().String("scope", "default", "配置域")
 	credentialListCmd := &cobra.Command{
 		Use:   "list",
@@ -177,7 +178,31 @@ func newRootCmd() *cobra.Command {
 			return runCredentialRemove(mgr.HomeDir(), args[0])
 		},
 	}
-	credentialCmd.AddCommand(credentialAddCmd, credentialListCmd, credentialRemoveCmd)
+	loginCmd := &cobra.Command{Use: "login <id>", Short: "在本机浏览器中授权 OAuth，使用回环回调和 PKCE", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		return runCredentialLogin(cmd.Context(), args[0])
+	}}
+	var remote bool
+	revokeCmd := &cobra.Command{Use: "revoke <id>", Short: "停用本机 managed_http 凭据，可选远端撤销", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		mgr, err := config.NewManager()
+		if err != nil {
+			return err
+		}
+		store, err := credentials.NewStore(mgr.HomeDir())
+		if err != nil {
+			return err
+		}
+		defer store.Close()
+		if remote {
+			if err := store.RevokeRemote(cmd.Context(), args[0]); err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "本机已停用，远端撤销端点已确认请求。")
+			return nil
+		}
+		return store.RevokeHTTP(cmd.Context(), args[0])
+	}}
+	revokeCmd.Flags().BoolVar(&remote, "remote", false, "本机停用后，向用户配置的同源撤销端点提交请求")
+	credentialCmd.AddCommand(loginCmd, revokeCmd, credentialAddCmd, credentialListCmd, credentialRemoveCmd)
 
 	diagCmd := &cobra.Command{Use: "diag", Aliases: []string{"d"}, Short: "查看运行诊断信息"}
 	diagTimeoutCmd := &cobra.Command{
