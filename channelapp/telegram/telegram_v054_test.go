@@ -982,6 +982,7 @@ func newHandlerWithMockAgent(t *testing.T) (*Handler, mockBotServer) {
 	if err != nil {
 		t.Fatalf("failed to create session manager: %v", err)
 	}
+	closeBindingManager(t, sessMgr)
 	mockAgent := &mockAgentProvider{
 		sessions: sessMgr,
 		configSnap: agentConfigSnapshot{
