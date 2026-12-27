@@ -1605,6 +1605,7 @@ func (h *AgentHandler) syncChatRunConcurrent(ctx context.Context, client *Client
 		h.sendSessionHistoryError(client, runID, parentID, err)
 		return err
 	}
+	ctx = h.bindRetrievalConnection(ctx, client, sess, execSess)
 	turn := agent.MultimodalUserTurnInput(data.Message, data.Attachments)
 	result, iterations, err := h.syncTurn(ctx, execSess, sessionID, turn, data)
 	if err != nil {
@@ -1712,6 +1713,7 @@ func (h *AgentHandler) streamChatRunConcurrent(ctx context.Context, client *Clie
 		h.sendSessionHistoryError(client, runID, parentID, err)
 		return err
 	}
+	ctx = h.bindRetrievalConnection(ctx, client, sess, execSess)
 	turn := agent.MultimodalUserTurnInput(data.Message, data.Attachments)
 	var streamCh <-chan agent.ChatEvent
 	if runtime, ok := h.agent.(boundStreamRuntime); ok && execSess != nil {
