@@ -50,7 +50,7 @@ func (s *Server) protectedHTTPHandler(mux http.Handler) http.Handler {
 	if s.telemetryOn {
 		handler = telemetry.HTTPMiddleware(handler)
 	}
-	return redactDeliverablePath(s.loggingMiddleware(handler))
+	return redactDeliverablePath(s.observeRecommendationList(s.loggingMiddleware(handler)))
 }
 
 // Keep credentials out of access logs, rejection logs and telemetry spans,
