@@ -17,6 +17,7 @@ func TestHandlerQueuesMessagesWithoutCancellingCurrentRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseRecoveryTestManager(t, mgr)
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var mu sync.Mutex
@@ -82,6 +83,7 @@ func TestHandlerEventsReplayFromCursor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseRecoveryTestManager(t, mgr)
 	h := NewAgentHandler(&stubAgentRuntime{
 		sessions: mgr,
 		tools:    tool.NewRegistry(),
@@ -146,6 +148,7 @@ func TestHandlerStartRestoresPersistedRunOnlyOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseRecoveryTestManager(t, mgr)
 	started := make(chan string, 2)
 	runtime := &stubAgentRuntime{
 		sessions: mgr,

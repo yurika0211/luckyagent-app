@@ -97,6 +97,7 @@ func TestFinishedRunEmitsTerminalStatusAndLeavesActivity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseRecoveryTestManager(t, mgr)
 	h := NewAgentHandler(&stubAgentRuntime{
 		sessions: mgr,
 		tools:    tool.NewRegistry(),
@@ -144,6 +145,7 @@ func TestCancelPersistsTerminalStateBeforeActivityQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseRecoveryTestManager(t, mgr)
 	started := make(chan struct{})
 	h := NewAgentHandler(&stubAgentRuntime{
 		sessions: mgr,
