@@ -13,7 +13,10 @@ go run ./cmd/la-memory-bench --help
 
 The default dataset is synthetic and isolated in a temporary memory vault. The
 synthetic vault uses LuckyAgent Markdown memory notes with YAML frontmatter,
-wikilinks, aliases, tags, and temporal-state fields.
+wikilinks, aliases, tags, and temporal-state fields. Generated notes start
+23 hours before setup so ordinary setup time and delayed rounds stay in the
+same 6–24 hour Tidal feedback bin. Runs lasting an hour or more can cross the
+boundary. Access updates can also change the bin.
 
 ## Recommended A/B Run
 
