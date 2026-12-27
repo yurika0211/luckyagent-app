@@ -73,6 +73,7 @@ type Server struct {
 	statsMu         sync.RWMutex
 	chatCancelMu    sync.Mutex
 	chatCancels     map[string]*chatCancellation
+	voiceSessions   sync.Map
 
 	// 限流
 	rateLimiter *rateLimiter
@@ -484,6 +485,7 @@ func (s *Server) Start() error {
 		GatewayByName:        s.handleGatewayByName,
 		Root:                 s.handleRoot,
 	})
+	mux.HandleFunc("/api/v1/voice", s.handleVoice)
 	mux.HandleFunc("/api/v1/mcp/servers", s.handleMCPServers)
 	mux.HandleFunc("/api/v1/diagnostics/perf", s.handlePerfDiagnostics)
 	s.registerProactiveBehaviorRoutes(mux)
