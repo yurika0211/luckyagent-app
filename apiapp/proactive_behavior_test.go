@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -194,13 +195,13 @@ func TestProactiveBehaviorIngressAndRecommendationEndpoints(t *testing.T) {
 	}
 }
 
-func TestReconcileProactiveTasksAndRecommendations(t *testing.T) {
-	now := time.Now().UTC()
+func newProactiveSnapshot(t *testing.T, now time.Time) *behavior.Store {
+	t.Helper()
 	store, err := behavior.Open(t.TempDir() + "/behavior.db")
 	if err != nil {
 		t.Fatalf("behavior.Open: %v", err)
 	}
-	defer store.Close()
+	t.Cleanup(func() { _ = store.Close() })
 
 	ctx := context.Background()
 	if err := store.SetDeviceGrant(ctx, "default", "own_focus", "desk-1", 1, true, false, now.Format(time.RFC3339Nano)); err != nil {
@@ -234,6 +235,13 @@ func TestReconcileProactiveTasksAndRecommendations(t *testing.T) {
 	if err != nil || !published {
 		t.Fatalf("Publish: published=%v err=%v", published, err)
 	}
+	return store
+}
+
+func TestReconcileProactiveTasksAndRecommendations(t *testing.T) {
+	now := time.Now().UTC()
+	store := newProactiveSnapshot(t, now)
+	ctx := context.Background()
 	prop, ok, err := store.OpportunityAt(ctx, "default", 1, behavior.Intent{
 		Project:            "luckyagent",
 		Goal:               "proactive completion",
@@ -249,6 +257,7 @@ func TestReconcileProactiveTasksAndRecommendations(t *testing.T) {
 		ActivityState: "idle",
 		TaskValidity:  time.Hour,
 		MaxTokens:     1000,
+		WorthFn:       defaultRecommendationWorthGate,
 		MaxActiveTime: 5 * time.Minute,
 	}
 	// First pass: proposal is submitted with budget/validity and bound with grant lineage.
@@ -365,5 +374,108 @@ func TestReconcileProactiveBusyGateWorthGateAndRevocationSuspend(t *testing.T) {
 	suspended := q.ListByState(autonomy.TaskSuspended)
 	if len(suspended) != 1 {
 		t.Fatalf("expected 1 suspended task after grant revocation, got %d", len(suspended))
+	}
+}
+
+func TestReconcileTerminalProposals(t *testing.T) {
+	for _, state := range []autonomy.TaskState{autonomy.TaskBlocked, autonomy.TaskExpired, autonomy.TaskDone, autonomy.TaskSuspended} {
+		t.Run(string(state), func(t *testing.T) {
+			now := time.Now().UTC()
+			ctx := context.Background()
+			store := newProactiveSnapshot(t, now)
+			prop, ok, err := store.OpportunityAt(ctx, "default", 1, behavior.Intent{
+				Project: "test", Goal: "investigate", Question: "Check module?", AcceptanceCriteria: []string{"status"}, Action: behavior.ActionInvestigate,
+			}, now)
+			if err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			opts := proactiveReconcileOptions{ActivityState: "idle", TaskValidity: time.Minute, MaxTokens: 8000, retired: make(map[string]string)}
+			q := autonomy.NewTaskQueue(16)
+			sync := func() { reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", now, opts) }
+			sync()
+			tasks := q.ListAll()
+			if len(tasks) != 1 {
+				t.Fatalf("tasks=%d", len(tasks))
+			}
+			task := tasks[0]
+			if task.MaxTokens != 4000 || task.MaxActiveTimeNanos != int64(time.Minute) {
+				t.Errorf("investigate budget: tokens=%d time=%d", task.MaxTokens, task.MaxActiveTimeNanos)
+			}
+			switch state {
+			case autonomy.TaskBlocked:
+				err = q.Block(task.ID, "cannot complete")
+			case autonomy.TaskExpired:
+				claimed := q.Pull("test")
+				if claimed == nil {
+					t.Fatal("claim failed")
+				}
+				if e := q.AdmitProactiveCall(task.ID, claimed.ExecutionGeneration, 10, task.ValidUntil); !errors.Is(e, autonomy.ErrTaskExpired) {
+					t.Fatalf("expire: %v", e)
+				}
+			case autonomy.TaskDone:
+				err = q.Complete(task.ID, "No tool evidence; do not recommend.")
+			case autonomy.TaskSuspended:
+				err = q.SuspendProactive(task.ID, "checkpoint", 1)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			sync()
+			sync() // Repeat with the same retirement cache.
+			open, err := store.ListProposals(ctx, "default", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state == autonomy.TaskSuspended {
+				if len(open) != 1 || open[0].ProposalID != prop.ProposalID {
+					t.Fatal("suspension lost its proposal")
+				}
+				return
+			}
+			if len(open) != 0 {
+				t.Errorf("%s left %d open proposal(s)", state, len(open))
+			}
+			old, err := store.ListProposals(ctx, "default", false)
+			if err != nil || len(old) != 1 || old[0].ProposalID != prop.ProposalID {
+				t.Fatalf("proposal history lost: %v", err)
+			}
+			q = autonomy.NewTaskQueue(16)
+			sync()
+			if len(q.ListAll()) != 0 {
+				t.Fatalf("%s was enqueued again on queue recreation", state)
+			}
+		})
+	}
+}
+
+func TestProactivePauseCheckerRequiresLiveBinding(t *testing.T) {
+	now := time.Now().UTC()
+	ctx := context.Background()
+	store := newProactiveSnapshot(t, now)
+	check := proactivePauseChecker(store, "default")
+	if _, pause := check("absent", 1); !pause {
+		t.Fatal("missing binding was accepted")
+	}
+	b := behavior.ProactiveTaskBinding{TaskID: "task", ScopeID: "default", ProposalID: "prop", SnapshotSeq: 1, GrantSource: "own_focus", GrantDeviceID: "desk-1", GrantGeneration: 1, State: behavior.TaskBindingRunning}
+	if err := store.BindProactiveTask(ctx, b, now); err != nil {
+		t.Fatal(err)
+	}
+	if reason, pause := check(b.TaskID, 1); pause {
+		t.Fatal(reason)
+	}
+	if _, pause := proactivePauseChecker(store, "other")(b.TaskID, 1); !pause {
+		t.Fatal("unrelated scope was accepted")
+	}
+	if err := store.RequestProactivePause(ctx, b.TaskID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, pause := check(b.TaskID, 1); !pause {
+		t.Fatal("pause ignored")
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, pause := check(b.TaskID, 1); !pause {
+		t.Fatal("unavailable database was accepted")
 	}
 }

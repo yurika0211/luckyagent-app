@@ -9,10 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yurika0211/lucky-agent/agent"
 	"github.com/yurika0211/luckyagent-orchestrator/autonomy"
+	"github.com/yurika0211/luckyagent-runtime/config"
 	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
 	"github.com/yurika0211/luckyagent-runtime/proactive/behavior/winhost"
 	"github.com/yurika0211/luckyagent-runtime/provider"
+	"github.com/yurika0211/luckyagent-runtime/session"
+	"github.com/yurika0211/luckyagent-runtime/tool"
 )
 
 type failingWorthProvider struct {
@@ -49,13 +53,9 @@ func TestProductionWorthGateFailClosed(t *testing.T) {
 		t.Fatalf("default gate expected true, got ok=%v err=%v", ok, err)
 	}
 
-	// Simulate provider error -> must fail-closed (never fail-open).
-	fp := &failingWorthProvider{err: errors.New("provider timeout")}
-	resp, callErr := fp.Chat(context.Background(), nil)
-	if callErr == nil || resp != nil {
-		t.Fatal("expected error from failing provider")
+	if ok, err := srv.productionRecommendationWorthGate()(context.Background(), rec); ok || err == nil {
+		t.Errorf("unconfigured server: got ok=%v err=%v", ok, err)
 	}
-	_ = srv
 }
 
 func TestOutOfAppDeliveryGrantClaimAckAndNoDuplicate(t *testing.T) {
@@ -172,65 +172,67 @@ func (s *stubSnapModel) Recognize(_ context.Context, _ behavior.BehaviorBatch) (
 
 func TestWorthGateFailClosedAllErrorCases(t *testing.T) {
 	ctx := context.Background()
-	store, err := behavior.Open(t.TempDir() + "/behavior.db")
+	t0 := time.Now().UTC()
+	store := newProactiveSnapshot(t, t0)
+	rec := behavior.Recommendation{
+		RecommendationID: "rec-fg-1", ScopeID: "default", TaskID: "t1", SessionID: "s1", ResultRef: "r1",
+		SafeTitle: "Build diagnosis", SafeSummary: "The local build failed due to a missing test module.",
+		GrantSource: "own_focus", GrantDeviceID: "desk-1", GrantGeneration: 1,
+	}
+	if _, err := store.StageRecommendation(ctx, rec, t0); err != nil {
+		t.Fatal(err)
+	}
+	q := autonomy.NewTaskQueue(16)
+
+	mgr, err := config.NewManagerWithDir(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
-
-	col, _ := behavior.NewCollector(store, &behavior.Filter{}, nil, time.Hour)
-	t0 := time.Date(2026, 12, 9, 16, 0, 0, 0, time.UTC)
-	gen, _ := col.AuthorizeDevice(ctx, "u1", behavior.SourceForegroundApp, "desktop", t0)
-	_ = store.SetUpload(ctx, "u1", true, t0.Format(time.RFC3339Nano))
-	_, _ = col.Record(ctx, behavior.Observation{
-		EventID: "e1", DeviceID: "desktop", Source: behavior.SourceForegroundApp, AppID: "zed",
-		Summary: "Active app zed", ScopeID: "u1", GrantGeneration: gen, ObservedAt: t0,
-	}, t0)
-	batch, _ := store.Seal(ctx, "u1", 1, t0)
-	_, _ = store.Publish(ctx, behavior.Grant{Now: func() time.Time { return t0 }}, &stubSnapModel{snap: behavior.IntentSnapshot{
-		SnapshotID: "s1", ObservedUntil: t0, ValidUntil: t0.Add(time.Hour),
-		Intents: []behavior.Intent{{Project: "p", Goal: "g", Question: "q", Confidence: 0.9}},
-	}}, batch, t0)
-
-	rec := behavior.Recommendation{
-		RecommendationID: "rec-fg-1", ScopeID: "u1", TaskID: "t1", SessionID: "s1", ResultRef: "r1",
-		SafeTitle: "构建失败", SafeSummary: "检测到本地测试构建失败，建议排查。",
-		EvaluatedIntentSeq: batch.Seq, PolicyVersion: "v1",
-		GrantSource: string(behavior.SourceForegroundApp), GrantDeviceID: "desktop", GrantGeneration: gen,
+	fp := &failingWorthProvider{}
+	a, err := agent.NewWithInputs(agent.Options{}, &agent.Inputs{Config: mgr, Provider: fp, Sessions: &session.Manager{}, Tools: tool.NewRegistry()})
+	if err != nil {
+		t.Fatal(err)
 	}
-	_, _ = store.StageRecommendation(ctx, rec, t0)
-
-	cases := []struct {
-		name string
-		prov *failingWorthProvider
-		want string
+	t.Cleanup(func() { _ = a.Close() })
+	srv := &Server{agent: a}
+	for _, tc := range []struct {
+		name, reply string
+		err         error
+		want        string
 	}{
-		{"provider_error", &failingWorthProvider{err: errors.New("timeout")}, behavior.RecStateHeld},
-		{"empty_reply", &failingWorthProvider{reply: ""}, behavior.RecStateHeld},
-		{"non_yes_reply", &failingWorthProvider{reply: "MAYBE"}, behavior.RecStateHeld},
-		{"no_reply", &failingWorthProvider{reply: "NO"}, behavior.RecStateHeld},
-		{"yes_reply", &failingWorthProvider{reply: "YES"}, behavior.RecStateEligible},
-	}
-	for _, tc := range cases {
-		worthFn := func(c context.Context, r behavior.Recommendation) (bool, error) {
-			ok, err := defaultRecommendationWorthGate(c, r)
-			if err != nil || !ok {
-				return false, err
-			}
-			resp, callErr := tc.prov.Chat(c, nil)
-			if callErr != nil {
-				return false, callErr
-			}
-			if resp == nil {
-				return false, errors.New("empty")
-			}
-			return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(resp.Content)), "YES"), nil
+		{"yes", " YES ", nil, behavior.RecStateEligible},
+		{"provider_error", "", errors.New("timeout"), behavior.RecStateHeld},
+		{"empty", "", nil, behavior.RecStateHeld},
+		{"malformed", "YESTERDAY", nil, behavior.RecStateHeld},
+		{"no", "NO", nil, behavior.RecStateHeld},
+		{"recovered", "yes", nil, behavior.RecStateEligible},
+	} {
+		fp.reply, fp.err = tc.reply, tc.err
+		// Simulate an earlier permissive policy. An error during revalidation
+		// must actually demote it rather than merely returning a negative verdict.
+		old, err := store.EvaluateRecommendation(ctx, "default", rec.RecommendationID, "idle", "v1", defaultRecommendationWorthGate, func(string) bool { return true }, t0)
+		if err != nil || old.State != behavior.RecStateEligible {
+			t.Fatalf("setup: %v %v", old.State, err)
 		}
-		_, _ = store.EvaluateRecommendation(ctx, "u1", rec.RecommendationID, "idle", "v-"+tc.name, worthFn, func(a string) bool { return a == "idle" }, t0.Add(time.Minute))
-		list, lerr := store.ListRecommendations(ctx, "u1", tc.want)
+		opts := proactiveReconcileOptions{ActivityState: "idle", WorthFn: srv.productionRecommendationWorthGate()}
+		if !reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", t0.Add(time.Minute), opts) {
+			t.Fatal("reconciliation failed")
+		}
+		list, lerr := store.ListRecommendations(ctx, "default", tc.want)
 		if lerr != nil || len(list) != 1 {
-			t.Fatalf("%s: expected 1 recommendation in state %s, got len=%d err=%v", tc.name, tc.want, len(list), lerr)
+			t.Errorf("%s: expected one %s, got %d err=%v", tc.name, tc.want, len(list), lerr)
 		}
+	}
+	if !reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", t0.Add(time.Minute), proactiveReconcileOptions{ActivityState: "unknown", WorthFn: srv.productionRecommendationWorthGate()}) {
+		t.Fatal("unknown activity reconciliation failed")
+	}
+	if row, e := store.GetRecommendation(ctx, rec.RecommendationID); e != nil || row.State != behavior.RecStateHeld {
+		t.Fatal("unknown activity was not held", e)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if reconcileProactiveTasksAndRecommendations(canceled, store, q, "default", t0, proactiveReconcileOptions{}) {
+		t.Fatal("unavailable gate store must block delivery")
 	}
 }
 
