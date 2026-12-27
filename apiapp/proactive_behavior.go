@@ -597,7 +597,7 @@ func (s *Server) registerProactiveBehaviorRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/behavior/grant", s.handleBehaviorIngress)
 	mux.HandleFunc("/behavior/grant/status", s.handleBehaviorIngress)
 	mux.HandleFunc("/behavior/events", s.handleBehaviorIngress)
-	mux.HandleFunc("/api/v1/proactive/recommendations", s.handleProactiveRecommendations)
+	mux.HandleFunc(recommendationListPath, s.handleProactiveRecommendations)
 	mux.HandleFunc("/api/v1/proactive/recommendations/claim", s.handleProactiveRecommendationClaim)
 	mux.HandleFunc("/api/v1/proactive/recommendations/ack", s.handleProactiveRecommendationAck)
 	mux.HandleFunc("/api/v1/proactive/recommendations/reconcile", s.handleProactiveRecommendationReconcile)
@@ -629,23 +629,39 @@ func (s *Server) handleProactiveRecommendations(w http.ResponseWriter, r *http.R
 		return
 	}
 	if s.behaviorStore == nil {
+		listObservationFor(r).set("store", "unavailable")
 		s.sendError(w, "proactive behavior store is unavailable", http.StatusServiceUnavailable, "")
 		return
 	}
+	s.serveRecommendationList(w, r, s.behaviorStore)
+}
+
+type recommendationReader interface {
+	ListRecommendations(context.Context, string, string) ([]behavior.Recommendation, error)
+	ListDeviceClaims(context.Context, string, string) ([]behavior.DeliveryClaim, error)
+}
+
+func (s *Server) serveRecommendationList(w http.ResponseWriter, r *http.Request, store recommendationReader) {
 	scopeID := s.effectiveScopeID(r.URL.Query().Get("scope_id"))
 	state := strings.TrimSpace(r.URL.Query().Get("state"))
 	deviceID := strings.TrimSpace(r.URL.Query().Get("device_id"))
-
-	recs, err := s.behaviorStore.ListRecommendations(r.Context(), scopeID, state)
+	obs := listObservationFor(r)
+	ctx := r.Context()
+	recs, err := readRecommendationStage(ctx, obs, "recommendations", func() ([]behavior.Recommendation, error) {
+		return store.ListRecommendations(ctx, scopeID, state)
+	})
 	if err != nil {
-		s.sendError(w, "list recommendations failed", http.StatusInternalServerError, err.Error())
+		s.sendListReadError(w, obs, err, "list recommendations failed")
 		return
 	}
-	claims, err := s.behaviorStore.ListDeviceClaims(r.Context(), scopeID, deviceID)
+	claims, err := readRecommendationStage(ctx, obs, "claims", func() ([]behavior.DeliveryClaim, error) {
+		return store.ListDeviceClaims(ctx, scopeID, deviceID)
+	})
 	if err != nil {
-		s.sendError(w, "list recommendation claims failed", http.StatusInternalServerError, err.Error())
+		s.sendListReadError(w, obs, err, "list recommendation claims failed")
 		return
 	}
+	obs.set("complete", "ok")
 	s.sendJSON(w, http.StatusOK, map[string]any{
 		"scope_id":        scopeID,
 		"recommendations": recs,

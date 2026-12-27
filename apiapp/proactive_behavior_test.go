@@ -165,6 +165,26 @@ func TestProactiveBehaviorIngressAndRecommendationEndpoints(t *testing.T) {
 		t.Fatalf("ack status = %d body=%s", ackRec.Code, ackRec.Body.String())
 	}
 
+	// Refresh through the protected GET. Listing must not reserve another
+	// delivery, change the acknowledgement or lose the recommendation.
+	protected := s.protectedHTTPHandler(mux)
+	for range 2 {
+		req := httptest.NewRequest(http.MethodGet, recommendationListPath+"?device_id=desk-1", nil)
+		req.Header.Set("X-API-Key", "test-behavior-token")
+		rec := httptest.NewRecorder()
+		protected.ServeHTTP(rec, req)
+		var list struct {
+			Recommendations []behavior.Recommendation
+			Claims          []behavior.DeliveryClaim
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &list) != nil ||
+			len(list.Recommendations) != 1 || list.Recommendations[0].RecommendationID != "rec-http-1" ||
+			len(list.Claims) != 1 || list.Claims[0].State != behavior.ClaimStateAcked ||
+			list.Claims[0].ClaimToken != claimResp.Claim.ClaimToken {
+			t.Fatalf("refresh changed delivery state, status=%d", rec.Code)
+		}
+	}
+
 	// POST /api/v1/sessions/{id}/viewed.
 	viewReq := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/viewed", nil)
 	viewRec := httptest.NewRecorder()

@@ -109,11 +109,12 @@ type Server struct {
 	deliverableLinks *deliverableLinkStore
 
 	// Proactive behavior M0-M2 pipeline, store, ingress, and session ownership.
-	behaviorStore      *behavior.Store
-	behaviorCollector  *behavior.Collector
-	behaviorController *behavior.Controller
-	behaviorIngress    *behavior.Ingress
-	behaviorScopeID    string
+	behaviorStore        *behavior.Store
+	recommendationReads  recommendationReadMetrics
+	behaviorCollector    *behavior.Collector
+	behaviorController   *behavior.Controller
+	behaviorIngress      *behavior.Ingress
+	behaviorScopeID      string
 	behaviorStop         context.CancelFunc
 	behaviorLastChatUnix atomic.Int64
 	sessionOwnership     *agent.SessionOwnershipRegistry
@@ -714,7 +715,7 @@ func metricsPrometheusBody(s *Server) string {
 	if s == nil || s.metrics == nil {
 		return ""
 	}
-	body := s.metrics.ExportPrometheus()
+	body := s.metrics.ExportPrometheus() + s.recommendationReads.prometheus()
 	if s.agent == nil {
 		return body
 	}
