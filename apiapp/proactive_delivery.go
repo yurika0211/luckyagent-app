@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -80,6 +81,10 @@ func (s *Server) outOfAppChannelList() []ProactiveOutOfAppChannel {
 	return channels
 }
 
+// ErrNotificationNotSubmitted is only for adapters which can prove that
+// no send was attempted. Ordinary transport errors are ambiguous.
+var ErrNotificationNotSubmitted = errors.New("notification not submitted")
+
 // LinuxDesktopNotifier delivers OS notifications via notify-send on Linux
 // desktop sessions when out_of_app_notify is explicitly authorized.
 type LinuxDesktopNotifier struct {
@@ -113,6 +118,9 @@ func (n *LinuxDesktopNotifier) Deliver(ctx context.Context, rec behavior.Recomme
 	cmd := exec.CommandContext(notifyCtx, "notify-send", "--print-id", "--app-name=LuckyAgent", rec.SafeTitle, rec.SafeSummary)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if cmd.Process == nil {
+			return fmt.Errorf("%w: %w", ErrNotificationNotSubmitted, err)
+		}
 		return fmt.Errorf("notify-send failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	id, parseErr := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64)
@@ -235,25 +243,43 @@ func (s *Server) deliverEligibleOutOfApp(ctx context.Context, store *behavior.St
 			if err != nil || !claimed || claim.RecommendationID == "" {
 				continue
 			}
-			delErr := ch.Deliver(ctx, rec)
+			// The grant may change while this batch is being delivered.
+			var delErr error
+			if ctx.Err() != nil || !ch.Authorized(ctx, store, scopeID) {
+				delErr = ErrNotificationNotSubmitted
+			} else {
+				delErr = ch.Deliver(ctx, rec)
+			}
 			entry := ProactiveDeliveryLogEntry{
 				RecommendationID: rec.RecommendationID,
 				Channel:          ch.Name(),
 				DeviceID:         ch.DeviceID(),
 				DeliveredAt:      now.UTC().Format(time.RFC3339Nano),
 			}
-			switch notifier := ch.(type) {
-			case *LinuxDesktopNotifier:
-				entry.NotificationID = notifier.LastNotificationID
-			case *WindowsDesktopNotifier:
-				entry.NotificationID = notifier.LastNotificationID
-			}
+			// Once submitted, request cancellation must not lose the ACK.
+			settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			var settleErr error
 			if delErr == nil {
+				switch notifier := ch.(type) {
+				case *LinuxDesktopNotifier:
+					entry.NotificationID = notifier.LastNotificationID
+				case *WindowsDesktopNotifier:
+					entry.NotificationID = notifier.LastNotificationID
+				}
 				entry.Status = "accepted_by_daemon"
-				_, _ = store.AckDelivery(ctx, scopeID, rec.RecommendationID, ch.DeviceID(), claim.ClaimToken, now)
+				_, settleErr = store.AckDelivery(settle, scopeID, rec.RecommendationID, claim.DeviceID, claim.ClaimToken, now)
 			} else {
 				entry.Status = "failed"
 				entry.Error = delErr.Error()
+				if errors.Is(delErr, ErrNotificationNotSubmitted) {
+					settleErr = store.ReconcileUnknownDelivery(settle, scopeID, rec.RecommendationID, claim.DeviceID, claim.ClaimToken, behavior.ReconcileNeverSubmitted, now)
+				} else {
+					settleErr = store.MarkDeliveryUnknown(settle, scopeID, rec.RecommendationID, claim.DeviceID, claim.ClaimToken, now)
+				}
+			}
+			cancel()
+			if settleErr != nil {
+				entry.Error = strings.TrimSpace(entry.Error + " delivery reconciliation pending")
 			}
 			s.appendDeliveryLog(entry)
 			break
