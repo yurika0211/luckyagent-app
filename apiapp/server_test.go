@@ -878,6 +878,8 @@ func TestHandleChatSyncRunsLoopOncePerRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create agent: %v", err)
 	}
+	// Join the asynchronous recap before the fixture directory is removed.
+	defer a.Close()
 	if err := a.SetSandboxMode("dev"); err != nil {
 		t.Fatal(err)
 	}
