@@ -286,6 +286,45 @@ func TestOutOfAppFailedDeliveryNotConsumedAndNoExecutionEvidenceBlocked(t *testi
 		t.Fatalf("expected failed delivery log entry, got %+v", srv.outOfAppDeliveryLogs)
 	}
 
+	claims, err := store.ListDeviceClaims(ctx, "u2", "desktop-os-notify")
+	if err != nil || len(claims) != 1 || claims[0].State != behavior.ClaimStateUnknown {
+		t.Errorf("unconfirmed notification should require reconciliation: %v %v", len(claims), err)
+	}
+	srv.deliverEligibleOutOfApp(ctx, store, "u2", t0.Add(time.Minute))
+	if len(srv.outOfAppDeliveryLogs) != 1 {
+		t.Fatal("unconfirmed delivery was retried")
+	}
+	if len(claims) != 1 {
+		t.Fatal("missing claim")
+	}
+	if err := store.ReconcileUnknownDelivery(ctx, "u2", rec.RecommendationID, claims[0].DeviceID, claims[0].ClaimToken, behavior.ReconcileNeverSubmitted, t0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// No process can be started with an empty search path. No notification
+	// reached a daemon, so the reservation must be available for reuse.
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("DISPLAY", ":test")
+	offline := &Server{}
+	offline.RegisterOutOfAppChannel(&LinuxDesktopNotifier{})
+	offline.deliverEligibleOutOfApp(ctx, store, "u2", t0.Add(time.Minute))
+	claims, err = store.ListDeviceClaims(ctx, "u2", "desktop-os-notify")
+	if err != nil || len(claims) != 1 || claims[0].State != behavior.ClaimStateReleased {
+		t.Errorf("failed launch retained its reservation: %v %v", len(claims), err)
+	}
+	// A callback can return success as its request is being cancelled.
+	// Persist the ACK independently of the request lifetime.
+	deliverCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var deliveries int
+	retry := &Server{}
+	retry.RegisterOutOfAppChannel(&LinuxDesktopNotifier{NotifyFunc: func(context.Context, string, string) error { deliveries++; cancel(); return nil }})
+	retry.deliverEligibleOutOfApp(deliverCtx, store, "u2", t0.Add(time.Minute))
+	retry.deliverEligibleOutOfApp(ctx, store, "u2", t0.Add(time.Minute))
+	claims, err = store.ListDeviceClaims(ctx, "u2", "desktop-os-notify")
+	if err != nil || len(claims) != 1 || claims[0].State != behavior.ClaimStateAcked || deliveries != 1 {
+		t.Errorf("expected single confirmed notification, deliveries=%d err=%v", deliveries, err)
+	}
+
 	// 2. TaskDone with TokensUsed>0 but 0 completed tool operations must NOT stage a recommendation.
 	q := autonomy.NewTaskQueue(4)
 	task, _, err := q.SubmitProactiveWithOptions("prop-empty", "empty inv", "[MODE: investigate — READ-ONLY] check", int64(batch.Seq), autonomy.ProactiveTaskOptions{})

@@ -165,3 +165,10 @@ execution. An authorized client explicitly resumes one task with
 body. The endpoint returns `202` when a recovered task is released and `409`
 when no task is waiting. New messages may run while an old recovered task waits;
 the recovered task keeps its original run id and session binding.
+
+## Out-of-app delivery
+
+A failed process launch releases the claim and attention reservation. An
+ambiguous transport failure keeps its reservation until the claiming device
+reconciles it. Adapter success acknowledges daemon acceptance even when the
+request is concurrently cancelled. It does not imply the user read the message.
