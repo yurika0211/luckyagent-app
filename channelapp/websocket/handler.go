@@ -133,11 +133,16 @@ type AgentHandler struct {
 	charts        *chartLifecycle
 	taskWaits     map[string]string
 	pendingCharts map[string]pendingChartApply
-	started       bool
-	replays       map[*Client]*clientReplayLock
-	runReplays    map[string]*clientReplayLock
-	historyMus    map[string]*sync.Mutex
-	mu            sync.Mutex
+
+	recoveryMu      sync.Mutex
+	started         bool
+	recoveryPending bool
+	recovered       map[[2]string]bool
+
+	replays    map[*Client]*clientReplayLock
+	runReplays map[string]*clientReplayLock
+	historyMus map[string]*sync.Mutex
+	mu         sync.Mutex
 }
 
 // NewAgentHandler 创建 Agent 消息处理器
@@ -433,16 +438,35 @@ const staleRunTTL = 30 * time.Minute
 
 // Start restores queued and interrupted runs after the runtime process starts.
 func (h *AgentHandler) Start() {
-	h.mu.Lock()
-	if h.started {
-		h.mu.Unlock()
+	h.recoverRuns(false)
+}
+
+func (h *AgentHandler) recoverRuns(retryOnly bool) {
+	// Serialize retries without holding h.mu during disk I/O. A partial
+	// scan must not permanently mark startup complete or re-queue healthy
+	// runs which were already resumed or cancelled.
+	h.recoveryMu.Lock()
+	defer h.recoveryMu.Unlock()
+	if h.started || (retryOnly && !h.recoveryPending) {
 		return
 	}
-	h.started = true
-	h.mu.Unlock()
-
+	runs, err := h.store.RestoreableWithError()
+	h.recoveryPending = err != nil
+	if err != nil {
+		logger.Warn("websocket startup recovery incomplete", "error", err)
+		if h.recovered == nil {
+			h.recovered = make(map[[2]string]bool)
+		}
+	}
 	now := time.Now()
-	for _, persisted := range h.store.Restoreable() {
+	for _, persisted := range runs {
+		key := [2]string{persisted.SessionID, persisted.ID}
+		if h.recovered[key] {
+			continue
+		}
+		if h.recoveryPending {
+			h.recovered[key] = true
+		}
 		if runIsStale(persisted, now, staleRunTTL) {
 			h.expireStaleRun(persisted, now)
 			continue
@@ -473,8 +497,23 @@ func (h *AgentHandler) Start() {
 			runner = &sessionRunner{}
 			h.runners[persisted.SessionID] = runner
 		}
-		runner.queue = append(runner.queue, run)
+		// Chats accepted while a failed startup scan was being repaired
+		// already belong to the live runner.
+		known := runner.activeRuns[run.id] != nil
+		for _, queued := range runner.queue {
+			if queued != nil && queued.id == run.id {
+				known = true
+				break
+			}
+		}
+		if !known {
+			runner.queue = append(runner.queue, run)
+		}
 		h.mu.Unlock()
+	}
+	if !h.recoveryPending {
+		h.started = true
+		h.recovered = nil
 	}
 }
 
@@ -487,6 +526,7 @@ func (h *AgentHandler) ResumeSession(sessionID, runID string) bool {
 	if sessionID == "" {
 		return false
 	}
+	h.recoverRuns(true)
 	h.mu.Lock()
 	runner := h.runners[sessionID]
 	if runner == nil {
@@ -778,21 +818,13 @@ func (h *AgentHandler) handleCancel(client *Client, msg *Message) {
 			return
 		}
 	}
-	sessionID := strings.TrimSpace(data.SessionID)
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(msg.SessionID)
-	}
-	if sessionID == "" && client != nil {
-		sessionID = client.SessionID
-	}
-	if sessionID == "" {
-		errMsg, _ := NewMessage(TypeError, "", ErrorData{
-			Code:    "INVALID_DATA",
-			Message: "cancel requires a session id",
-		})
-		if client != nil {
-			client.TrySend(errMsg)
-		}
+	// A frame may omit its session ID for compatibility. Neither the frame
+	// nor its payload may redirect a cancellation to a different connection.
+	sessionID := client.SessionID
+	frameID, payloadID := strings.TrimSpace(msg.SessionID), strings.TrimSpace(data.SessionID)
+	if sessionID == "" || (frameID != "" && frameID != sessionID) || (payloadID != "" && payloadID != sessionID) {
+		errMsg, _ := NewMessage(TypeError, sessionID, ErrorData{Code: "INVALID_DATA", Message: "cancel requires the connected session"})
+		client.TrySend(errMsg)
 		return
 	}
 	// A run id targets that run only. Frames without one keep the session-wide

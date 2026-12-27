@@ -165,3 +165,11 @@ execution. An authorized client explicitly resumes one task with
 body. The endpoint returns `202` when a recovered task is released and `409`
 when no task is waiting. New messages may run while an old recovered task waits;
 the recovered task keeps its original run id and session binding.
+
+## Partial WebSocket recovery
+
+Startup keeps healthy sessions available and reports incomplete scans. A later
+Start or explicit ResumeSession retries the scan and deduplicates by session and
+run ID. Recovered jobs remain on hold until explicitly resumed. A cancel frame
+may omit the session ID. If provided, both frame and payload session IDs must
+match the connection.
