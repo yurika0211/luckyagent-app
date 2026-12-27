@@ -18,6 +18,17 @@ import (
 	"github.com/yurika0211/lucky-agent/agent"
 )
 
+func newSkillRouteServer(t *testing.T, a *agent.Agent) *Server {
+	t.Helper()
+	s := New(a, DefaultServerConfig())
+	t.Cleanup(func() {
+		if err := s.Stop(); err != nil {
+			t.Errorf("stop skill server: %v", err)
+		}
+	})
+	return s
+}
+
 // writeSkillFixture drops a skill directory into the agent's skills dir and
 // reloads, mirroring how a hand-installed skill appears.
 func writeSkillFixture(t *testing.T, a *agent.Agent, name, body string) {
@@ -45,7 +56,7 @@ func decodeJSON(t *testing.T, w *httptest.ResponseRecorder) map[string]interface
 
 func TestHandleSkillsEmpty(t *testing.T) {
 	a := createTestAgent(t)
-	s := New(a, DefaultServerConfig())
+	s := newSkillRouteServer(t, a)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/skills", nil)
 	w := httptest.NewRecorder()
@@ -64,7 +75,7 @@ func TestHandleSkillsEmpty(t *testing.T) {
 }
 
 func TestHandleSkillsMethodNotAllowed(t *testing.T) {
-	s := New(createTestAgent(t), DefaultServerConfig())
+	s := newSkillRouteServer(t, createTestAgent(t))
 	w := httptest.NewRecorder()
 	s.handleSkills(w, httptest.NewRequest(http.MethodPut, "/api/v1/skills", nil))
 	if w.Code != http.StatusMethodNotAllowed {
@@ -78,7 +89,7 @@ func TestHandleSkillsMethodNotAllowed(t *testing.T) {
 func TestHandleSkillsStateIsAString(t *testing.T) {
 	a := createTestAgent(t)
 	writeSkillFixture(t, a, "alpha", "# alpha\n\nDesc.\n\n## Tools\n\n- `do`: Do\n")
-	s := New(a, DefaultServerConfig())
+	s := newSkillRouteServer(t, a)
 
 	w := httptest.NewRecorder()
 	s.handleSkills(w, httptest.NewRequest(http.MethodGet, "/api/v1/skills", nil))
@@ -124,7 +135,7 @@ func TestHandleSkillsStateIsAString(t *testing.T) {
 func TestHandleSkillDetailAndLifecycle(t *testing.T) {
 	a := createTestAgent(t)
 	writeSkillFixture(t, a, "beta", "# beta\n\nDesc.\n\n## Tools\n\n- `do`: Do\n")
-	s := New(a, DefaultServerConfig())
+	s := newSkillRouteServer(t, a)
 
 	// Detail.
 	w := httptest.NewRecorder()
@@ -163,7 +174,7 @@ func TestHandleSkillReloadPreservesOtherSkills(t *testing.T) {
 	a := createTestAgent(t)
 	writeSkillFixture(t, a, "one", "# one\n\nDesc.\n\n## Tools\n\n- `do`: Do\n")
 	writeSkillFixture(t, a, "two", "# two\n\nDesc.\n\n## Tools\n\n- `do`: Do\n")
-	s := New(a, DefaultServerConfig())
+	s := newSkillRouteServer(t, a)
 
 	w := httptest.NewRecorder()
 	s.handleSkillRoutes(w, httptest.NewRequest(http.MethodPost, "/api/v1/skills/one/reload", nil))
@@ -190,7 +201,7 @@ func TestHandleSkillReloadPreservesOtherSkills(t *testing.T) {
 }
 
 func TestHandleSkillNotFound(t *testing.T) {
-	s := New(createTestAgent(t), DefaultServerConfig())
+	s := newSkillRouteServer(t, createTestAgent(t))
 	w := httptest.NewRecorder()
 	s.handleSkillRoutes(w, httptest.NewRequest(http.MethodGet, "/api/v1/skills/nope", nil))
 	if w.Code != http.StatusNotFound {
@@ -202,7 +213,7 @@ func TestHandleSkillNotFound(t *testing.T) {
 // from a URL segment.
 func TestHandleSkillRejectsTraversalName(t *testing.T) {
 	a := createTestAgent(t)
-	s := New(a, DefaultServerConfig())
+	s := newSkillRouteServer(t, a)
 
 	sentinel := filepath.Join(a.Config().HomeDir(), "config.json")
 	for _, path := range []string{
@@ -288,7 +299,7 @@ func pollInstall(t *testing.T, s *Server, id string) map[string]interface{} {
 }
 
 func TestHandleSkillInstallMissingFile(t *testing.T) {
-	s := New(createTestAgent(t), DefaultServerConfig())
+	s := newSkillRouteServer(t, createTestAgent(t))
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/skills/install", strings.NewReader("{}"))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -300,7 +311,7 @@ func TestHandleSkillInstallMissingFile(t *testing.T) {
 
 func TestHandleSkillInstallAcceptsArchiveAndConfirms(t *testing.T) {
 	a := createTestAgent(t)
-	s := New(a, DefaultServerConfig())
+	s := newSkillRouteServer(t, a)
 
 	archive := buildSkillTarGz(t, map[string]string{
 		"my-skill/SKILL.md": "---\nname: my_skill\ndescription: An installed skill.\n---\n\n# My Skill\n\n## Tools\n\n- `do`: Do a thing\n",
@@ -347,7 +358,7 @@ func TestHandleSkillInstallAcceptsArchiveAndConfirms(t *testing.T) {
 // TestHandleSkillInstallRejectsTraversalArchive is the end-to-end zip-slip case.
 func TestHandleSkillInstallRejectsTraversalArchive(t *testing.T) {
 	a := createTestAgent(t)
-	s := New(a, DefaultServerConfig())
+	s := newSkillRouteServer(t, a)
 
 	archive := buildSkillTarGz(t, map[string]string{
 		"my-skill/SKILL.md":   "# my skill\n",
@@ -398,7 +409,7 @@ func TestHandleSkillInstallRejectsTraversalArchive(t *testing.T) {
 }
 
 func TestHandleSkillInstallAbort(t *testing.T) {
-	s := New(createTestAgent(t), DefaultServerConfig())
+	s := newSkillRouteServer(t, createTestAgent(t))
 	archive := buildSkillTarGz(t, map[string]string{
 		"s/SKILL.md": "---\nname: abortme\ndescription: d.\n---\n\n# A\n",
 	})
@@ -421,7 +432,7 @@ func TestHandleSkillInstallAbort(t *testing.T) {
 }
 
 func TestHandleSkillInstallUnknownID(t *testing.T) {
-	s := New(createTestAgent(t), DefaultServerConfig())
+	s := newSkillRouteServer(t, createTestAgent(t))
 	w := httptest.NewRecorder()
 	s.handleSkillRoutes(w, httptest.NewRequest(http.MethodGet, "/api/v1/skills/installs/inst-1-abcd", nil))
 	if w.Code != http.StatusNotFound {
@@ -433,7 +444,7 @@ func TestHandleSkillInstallUnknownID(t *testing.T) {
 // handlers through the mux, since nothing else in the suite exercises routing.
 func TestSkillRoutesAreRegistered(t *testing.T) {
 	a := createTestAgent(t)
-	s := New(a, DefaultServerConfig())
+	s := newSkillRouteServer(t, a)
 	mux := http.NewServeMux()
 	s.registerRoutes(mux, []routeEntry{
 		{path: "/api/v1/skills", handler: s.handleSkills},
