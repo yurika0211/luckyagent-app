@@ -165,3 +165,7 @@ execution. An authorized client explicitly resumes one task with
 body. The endpoint returns `202` when a recovered task is released and `409`
 when no task is waiting. New messages may run while an old recovered task waits;
 the recovered task keeps its original run id and session binding.
+
+## Telegram approval replies
+
+An in-flight streamed approval is bound to its emitting task, sender, chat or forum topic and session. The handler checks the existing binding before processing reply anchors. A reply cannot create a session or use an empty session as an administrative wildcard. The built-in adapter addresses the emitted runtime request ID directly. A custom runtime that opts into text resolution remains responsible for selecting a pending request inside the supplied session. No prompt state survives task completion or cancellation. An approval outside the originating live stream must use its own approval surface.
