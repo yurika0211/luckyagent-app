@@ -20,6 +20,7 @@ func TestStartExpiresStaleRunningRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseRecoveryTestManager(t, mgr)
 	started := make(chan struct{}, 1)
 	h := NewAgentHandler(&stubAgentRuntime{
 		sessions: mgr,
@@ -70,6 +71,7 @@ func TestStartExpiresStaleQueuedRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseRecoveryTestManager(t, mgr)
 	h := NewAgentHandler(&stubAgentRuntime{sessions: mgr, tools: tool.NewRegistry()})
 	h.store = newRunStore(t.TempDir())
 	created := time.Now().UTC().Add(-2 * time.Hour)
@@ -93,6 +95,7 @@ func TestStartRestoresFreshRunningRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseRecoveryTestManager(t, mgr)
 	started := make(chan string, 1)
 	runtime := &stubAgentRuntime{
 		sessions: mgr,

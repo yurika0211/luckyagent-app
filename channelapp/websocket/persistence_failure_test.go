@@ -98,6 +98,7 @@ func TestQueuedEventPersistenceFailureSkipsRunAndContinuesQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseRecoveryTestManager(t, mgr)
 	calls := make(chan string, 2)
 	h := NewAgentHandler(&stubAgentRuntime{sessions: mgr, tools: tool.NewRegistry(), chatInputFn: func(_ context.Context, _ string, input agent.UserTurnInput) (string, error) {
 		calls <- input.RoutingText
@@ -146,6 +147,7 @@ func TestEventPersistenceFailureStopsExecutionWithoutSuccessfulEnd(t *testing.T)
 			if err != nil {
 				t.Fatal(err)
 			}
+			releaseRecoveryTestManager(t, mgr)
 			root := t.TempDir()
 			var restore func()
 			cancelled := make(chan struct{})

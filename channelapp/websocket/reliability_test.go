@@ -23,6 +23,7 @@ func TestChatRetryDoesNotExecuteAgainAndConflictsAreRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseRecoveryTestManager(t, mgr)
 	var calls atomic.Int32
 	started, release := make(chan struct{}), make(chan struct{})
 	runtime := &stubAgentRuntime{sessions: mgr, tools: tool.NewRegistry(), chatInputFn: func(ctx context.Context, id string, input agent.UserTurnInput) (string, error) {
@@ -193,6 +194,7 @@ func TestReplayAcceptedRunReplaysDurableAssistantAndAcceptedStatus(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseRecoveryTestManager(t, mgr)
 	sess := mgr.Ensure("durable")
 	created := time.Now().UTC().Truncate(time.Second)
 	if err := sess.AddProviderMessageWithError(provider.Message{
@@ -290,6 +292,7 @@ func TestCancelRunIDLeavesOtherRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseRecoveryTestManager(t, mgr)
 	releaseA := make(chan struct{})
 	releaseB := make(chan struct{})
 	started := make(chan string, 4)
@@ -396,6 +399,7 @@ func TestStreamWithoutDoneOrErrorCauseFailsTheRun(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			releaseRecoveryTestManager(t, mgr)
 			h := NewAgentHandler(&stubAgentRuntime{sessions: mgr, tools: tool.NewRegistry(), chatStreamInputFn: func(context.Context, string, agent.UserTurnInput) (<-chan agent.ChatEvent, error) {
 				out := make(chan agent.ChatEvent, len(tc.events))
 				for _, event := range tc.events {
@@ -474,6 +478,7 @@ func TestReplayAcceptedRunNeverUsesUntaggedAssistantOfAnotherRun(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			releaseRecoveryTestManager(t, mgr)
 			sess := mgr.Ensure("leak")
 			// run-a's answer, stored the way production stores it: no RunID.
 			if err := sess.AddProviderMessageWithError(provider.Message{Role: "assistant", Content: "run-a answer"}); err != nil {
@@ -527,6 +532,7 @@ func TestConcurrentRetriesPersistOneStableTerminalEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseRecoveryTestManager(t, mgr)
 	sess := mgr.Ensure("race")
 	if err := sess.AddProviderMessageWithError(provider.Message{Role: "assistant", Content: "answer", RunID: "run"}); err != nil {
 		t.Fatal(err)
@@ -623,5 +629,18 @@ func TestCancelOfFinishedRunDoesNotBroadcastCancelled(t *testing.T) {
 	frames := drainFrames(client)
 	if len(frames) != 1 || statusState(frames[0]) != "cancelled" {
 		t.Fatalf("unknown run cancel frames = %#v", frames)
+	}
+}
+
+// Managers created by the recovery tests own their SQLite indexes. Older
+// standalone runtime versions do not expose Close, but the launcher does.
+func releaseRecoveryTestManager(t *testing.T, mgr *session.Manager) {
+	t.Helper()
+	if closer, ok := any(mgr).(interface{ Close() error }); ok {
+		t.Cleanup(func() {
+			if err := closer.Close(); err != nil {
+				t.Errorf("close recovery session index: %v", err)
+			}
+		})
 	}
 }
