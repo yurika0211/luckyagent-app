@@ -1,6 +1,8 @@
 package telegram
 
 import (
+	"github.com/yurika0211/luckyagent-app/channelapp/internal/chatbindings"
+
 	"context"
 	"encoding/json"
 	"errors"
@@ -510,6 +512,9 @@ type telegramCommandHandler func(ctx context.Context, msg *gateway.Message) erro
 
 // Handler processes Telegram bot commands and messages with per-chat session management.
 type Handler struct {
+	sessionWriter   chatbindings.Writer
+	sessionCreateMu sync.Mutex
+
 	adapter  telegramSender
 	mcpAdmin mcpclient.Admin
 	agent    agentProvider
@@ -1161,27 +1166,16 @@ func (h *Handler) loadChatSessions() {
 
 // saveChatSessions 持久化 chatID→sessionID 映射到磁盘
 func (h *Handler) saveChatSessions() {
-	path := h.chatSessionsPath()
-	if path == "" {
-		return
-	}
-
-	h.mu.RLock()
-	csd := chatSessionsData{
-		ChatSessions: make(map[string]string, len(h.sessions)),
-	}
-	for k, v := range h.sessions {
-		csd.ChatSessions[k] = v
-	}
-	h.mu.RUnlock()
-
-	data, err := json.MarshalIndent(csd, "", "  ")
+	err := h.sessionWriter.Save(h.chatSessionsPath(), func() map[string]string {
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		snapshot := make(map[string]string, len(h.sessions))
+		for scope, sid := range h.sessions {
+			snapshot[scope] = sid
+		}
+		return snapshot
+	})
 	if err != nil {
-		fmt.Printf("[telegram] warning: failed to marshal chat_sessions: %v\n", err)
-		return
-	}
-
-	if err := os.WriteFile(path, data, 0600); err != nil {
 		fmt.Printf("[telegram] warning: failed to write chat_sessions.json: %v\n", err)
 	}
 }
@@ -1195,6 +1189,16 @@ func (h *Handler) getSessionID(chatID string) string {
 	}
 	h.mu.RUnlock()
 
+	// Only competing misses need serialization. Never hold h.mu over disk I/O.
+	h.sessionCreateMu.Lock()
+	defer h.sessionCreateMu.Unlock()
+	h.mu.RLock()
+	sid := h.sessions[chatID]
+	h.mu.RUnlock()
+	if strings.TrimSpace(sid) != "" {
+		return sid
+	}
+
 	// Create new session via agent
 	sessions := h.sessionManager()
 	if sessions == nil {
@@ -1202,6 +1206,10 @@ func (h *Handler) getSessionID(chatID string) string {
 	}
 	sess := sessions.New()
 	h.mu.Lock()
+	if bound := h.sessions[chatID]; strings.TrimSpace(bound) != "" {
+		h.mu.Unlock()
+		return bound
+	}
 	h.sessions[chatID] = sess.ID
 	h.mu.Unlock()
 	h.saveChatSessions()

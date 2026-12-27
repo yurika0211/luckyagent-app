@@ -557,6 +557,7 @@ func TestHandlerTaskManagement(t *testing.T) {
 func TestHandlerGetResetSession(t *testing.T) {
 	sessMgr, err := session.NewManager(t.TempDir())
 	require.NoError(t, err)
+	closeBindingManager(t, sessMgr)
 
 	h := &Handler{
 		sessions: make(map[string]string),
