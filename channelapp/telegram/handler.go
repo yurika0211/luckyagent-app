@@ -565,6 +565,8 @@ type Handler struct {
 }
 
 type chatTask struct {
+	source *gateway.Message
+	prompt *pendingPrompt
 	cancel context.CancelFunc
 }
 
@@ -1469,13 +1471,16 @@ func (h *Handler) notifyQueued(chatID string, replyToMsgID string, ahead int) {
 	_ = h.adapter.Send(sendCtx, chatID, text)
 }
 
-func (h *Handler) beginChatTask(chatID string, parent context.Context) (context.Context, *chatTask) {
+func (h *Handler) beginChatTask(chatID string, parent context.Context, source ...*gateway.Message) (context.Context, *chatTask) {
 	h.mu.Lock()
 	if h.tasks == nil {
 		h.tasks = make(map[string]*chatTask)
 	}
 	taskCtx, cancel := context.WithCancel(parent)
 	task := &chatTask{cancel: cancel}
+	if len(source) > 0 {
+		task.source = source[0]
+	}
 	h.tasks[chatID] = task
 	h.mu.Unlock()
 	return taskCtx, task
@@ -1707,10 +1712,10 @@ func (h *Handler) HandleMessage(ctx context.Context, msg *gateway.Message) error
 		return err
 	}
 
-	h.bindSessionFromReplyAnchor(msg)
 	if handled, err := h.tryResolvePendingApproval(ctx, msg); handled || err != nil {
 		return err
 	}
+	h.bindSessionFromReplyAnchor(msg)
 	input := h.buildUserTurnInput(ctx, msg.Text, msg.Attachments)
 	if msg.ReplyTo != nil {
 		input = h.withReplyAnchorContext(input, msg)
@@ -1723,27 +1728,6 @@ func (h *Handler) HandleMessage(ctx context.Context, msg *gateway.Message) error
 
 	// Group chats: only respond if mentioned or replied to (already filtered by adapter)
 	return h.dispatchChatAsync(ctx, msg, input)
-}
-
-func (h *Handler) tryResolvePendingApproval(ctx context.Context, msg *gateway.Message) (bool, error) {
-	if h == nil || msg == nil || strings.TrimSpace(msg.Text) == "" || len(msg.Attachments) > 0 {
-		return false, nil
-	}
-	resolver, ok := h.chatService().(interface {
-		ResolvePendingText(sessionID, text string) (tool.PendingApproval, bool, error)
-	})
-	if !ok || resolver == nil {
-		return false, nil
-	}
-	sessionID := h.getSessionID(msg.Chat.ID)
-	resolved, handled, err := resolver.ResolvePendingText(sessionID, msg.Text)
-	if !handled {
-		return false, nil
-	}
-	if err != nil {
-		return true, h.sendLuckyNotice(ctx, msg, "没能处理这次确认："+err.Error())
-	}
-	return true, h.sendLuckyNotice(ctx, msg, "已收到："+resolved.Summary)
 }
 
 func (h *Handler) bindSessionFromReplyAnchor(msg *gateway.Message) bool {
@@ -2000,7 +1984,7 @@ func (h *Handler) handleChat(ctx context.Context, msg *gateway.Message, input ag
 	}
 
 	scope := telegramConversationScope(msg)
-	taskCtx, task := h.beginChatTask(scope, ctx)
+	taskCtx, task := h.beginChatTask(scope, ctx, msg)
 	defer h.finishChatTask(scope, task)
 
 	h.reactToIncomingMessage(msg)
@@ -2749,6 +2733,9 @@ func (h *Handler) handleChatNarrativeStream(ctx context.Context, msg *gateway.Me
 				}
 
 			case turn.ChatEventApprovalRequired:
+				if evt.Approval != nil && evt.Approval.SessionID == sessionID {
+					h.rememberPrompt(msg, sessionID, evt.Approval.RequestID, evt.Approval.Kind)
+				}
 				emitProgress(formatGatewayApprovalPrompt(evt))
 
 			case turn.ChatEventToolCall:
@@ -2941,6 +2928,9 @@ func (h *Handler) handleChatStream(ctx context.Context, sender gateway.StreamSen
 				}
 
 			case turn.ChatEventApprovalRequired:
+				if evt.Approval != nil && evt.Approval.SessionID == sessionID {
+					h.rememberPrompt(msg, sessionID, evt.Approval.RequestID, evt.Approval.Kind)
+				}
 				emitProgress(formatGatewayApprovalPrompt(evt))
 
 			case turn.ChatEventToolCall:

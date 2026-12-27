@@ -147,6 +147,10 @@ contains content/session/done, not intermediate tool or approval events.
 Missing optional backends return Unavailable; unexpected handler panics become
 a generic Internal error. The wrapper owns listener and limiter shutdown.
 
+## Telegram approval replies
+
+An in-flight streamed approval is bound to its emitting task, sender, chat or forum topic and session. The handler checks the existing binding before processing reply anchors. A reply cannot create a session or use an empty session as an administrative wildcard. The built-in adapter addresses the emitted runtime request ID directly. A custom runtime that opts into text resolution remains responsible for selecting a pending request inside the supplied session. No prompt state survives task completion or cancellation. An approval outside the originating live stream must use its own approval surface.
+
 ## Validation
 
 Tests use temporary runtime homes and local model servers. The RAG stream
