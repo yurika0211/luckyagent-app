@@ -1,6 +1,8 @@
 package telegram
 
 import (
+	"github.com/yurika0211/luckyagent-app/channelapp/internal/chatbindings"
+
 	"context"
 	"encoding/json"
 	"errors"
@@ -510,6 +512,9 @@ type telegramCommandHandler func(ctx context.Context, msg *gateway.Message) erro
 
 // Handler processes Telegram bot commands and messages with per-chat session management.
 type Handler struct {
+	sessionWriter   chatbindings.Writer
+	sessionCreateMu sync.Mutex
+
 	adapter  telegramSender
 	mcpAdmin mcpclient.Admin
 	agent    agentProvider
@@ -565,6 +570,8 @@ type Handler struct {
 }
 
 type chatTask struct {
+	source *gateway.Message
+	prompt *pendingPrompt
 	cancel context.CancelFunc
 }
 
@@ -1159,27 +1166,16 @@ func (h *Handler) loadChatSessions() {
 
 // saveChatSessions 持久化 chatID→sessionID 映射到磁盘
 func (h *Handler) saveChatSessions() {
-	path := h.chatSessionsPath()
-	if path == "" {
-		return
-	}
-
-	h.mu.RLock()
-	csd := chatSessionsData{
-		ChatSessions: make(map[string]string, len(h.sessions)),
-	}
-	for k, v := range h.sessions {
-		csd.ChatSessions[k] = v
-	}
-	h.mu.RUnlock()
-
-	data, err := json.MarshalIndent(csd, "", "  ")
+	err := h.sessionWriter.Save(h.chatSessionsPath(), func() map[string]string {
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		snapshot := make(map[string]string, len(h.sessions))
+		for scope, sid := range h.sessions {
+			snapshot[scope] = sid
+		}
+		return snapshot
+	})
 	if err != nil {
-		fmt.Printf("[telegram] warning: failed to marshal chat_sessions: %v\n", err)
-		return
-	}
-
-	if err := os.WriteFile(path, data, 0600); err != nil {
 		fmt.Printf("[telegram] warning: failed to write chat_sessions.json: %v\n", err)
 	}
 }
@@ -1193,6 +1189,16 @@ func (h *Handler) getSessionID(chatID string) string {
 	}
 	h.mu.RUnlock()
 
+	// Only competing misses need serialization. Never hold h.mu over disk I/O.
+	h.sessionCreateMu.Lock()
+	defer h.sessionCreateMu.Unlock()
+	h.mu.RLock()
+	sid := h.sessions[chatID]
+	h.mu.RUnlock()
+	if strings.TrimSpace(sid) != "" {
+		return sid
+	}
+
 	// Create new session via agent
 	sessions := h.sessionManager()
 	if sessions == nil {
@@ -1200,6 +1206,10 @@ func (h *Handler) getSessionID(chatID string) string {
 	}
 	sess := sessions.New()
 	h.mu.Lock()
+	if bound := h.sessions[chatID]; strings.TrimSpace(bound) != "" {
+		h.mu.Unlock()
+		return bound
+	}
 	h.sessions[chatID] = sess.ID
 	h.mu.Unlock()
 	h.saveChatSessions()
@@ -1469,13 +1479,16 @@ func (h *Handler) notifyQueued(chatID string, replyToMsgID string, ahead int) {
 	_ = h.adapter.Send(sendCtx, chatID, text)
 }
 
-func (h *Handler) beginChatTask(chatID string, parent context.Context) (context.Context, *chatTask) {
+func (h *Handler) beginChatTask(chatID string, parent context.Context, source ...*gateway.Message) (context.Context, *chatTask) {
 	h.mu.Lock()
 	if h.tasks == nil {
 		h.tasks = make(map[string]*chatTask)
 	}
 	taskCtx, cancel := context.WithCancel(parent)
 	task := &chatTask{cancel: cancel}
+	if len(source) > 0 {
+		task.source = source[0]
+	}
 	h.tasks[chatID] = task
 	h.mu.Unlock()
 	return taskCtx, task
@@ -1707,10 +1720,10 @@ func (h *Handler) HandleMessage(ctx context.Context, msg *gateway.Message) error
 		return err
 	}
 
-	h.bindSessionFromReplyAnchor(msg)
 	if handled, err := h.tryResolvePendingApproval(ctx, msg); handled || err != nil {
 		return err
 	}
+	h.bindSessionFromReplyAnchor(msg)
 	input := h.buildUserTurnInput(ctx, msg.Text, msg.Attachments)
 	if msg.ReplyTo != nil {
 		input = h.withReplyAnchorContext(input, msg)
@@ -1723,27 +1736,6 @@ func (h *Handler) HandleMessage(ctx context.Context, msg *gateway.Message) error
 
 	// Group chats: only respond if mentioned or replied to (already filtered by adapter)
 	return h.dispatchChatAsync(ctx, msg, input)
-}
-
-func (h *Handler) tryResolvePendingApproval(ctx context.Context, msg *gateway.Message) (bool, error) {
-	if h == nil || msg == nil || strings.TrimSpace(msg.Text) == "" || len(msg.Attachments) > 0 {
-		return false, nil
-	}
-	resolver, ok := h.chatService().(interface {
-		ResolvePendingText(sessionID, text string) (tool.PendingApproval, bool, error)
-	})
-	if !ok || resolver == nil {
-		return false, nil
-	}
-	sessionID := h.getSessionID(msg.Chat.ID)
-	resolved, handled, err := resolver.ResolvePendingText(sessionID, msg.Text)
-	if !handled {
-		return false, nil
-	}
-	if err != nil {
-		return true, h.sendLuckyNotice(ctx, msg, "没能处理这次确认："+err.Error())
-	}
-	return true, h.sendLuckyNotice(ctx, msg, "已收到："+resolved.Summary)
 }
 
 func (h *Handler) bindSessionFromReplyAnchor(msg *gateway.Message) bool {
@@ -2000,7 +1992,7 @@ func (h *Handler) handleChat(ctx context.Context, msg *gateway.Message, input ag
 	}
 
 	scope := telegramConversationScope(msg)
-	taskCtx, task := h.beginChatTask(scope, ctx)
+	taskCtx, task := h.beginChatTask(scope, ctx, msg)
 	defer h.finishChatTask(scope, task)
 
 	h.reactToIncomingMessage(msg)
@@ -2749,6 +2741,9 @@ func (h *Handler) handleChatNarrativeStream(ctx context.Context, msg *gateway.Me
 				}
 
 			case turn.ChatEventApprovalRequired:
+				if evt.Approval != nil && evt.Approval.SessionID == sessionID {
+					h.rememberPrompt(msg, sessionID, evt.Approval.RequestID, evt.Approval.Kind)
+				}
 				emitProgress(formatGatewayApprovalPrompt(evt))
 
 			case turn.ChatEventToolCall:
@@ -2941,6 +2936,9 @@ func (h *Handler) handleChatStream(ctx context.Context, sender gateway.StreamSen
 				}
 
 			case turn.ChatEventApprovalRequired:
+				if evt.Approval != nil && evt.Approval.SessionID == sessionID {
+					h.rememberPrompt(msg, sessionID, evt.Approval.RequestID, evt.Approval.Kind)
+				}
 				emitProgress(formatGatewayApprovalPrompt(evt))
 
 			case turn.ChatEventToolCall:

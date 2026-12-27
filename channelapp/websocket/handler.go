@@ -133,11 +133,16 @@ type AgentHandler struct {
 	charts        *chartLifecycle
 	taskWaits     map[string]string
 	pendingCharts map[string]pendingChartApply
-	started       bool
-	replays       map[*Client]*clientReplayLock
-	runReplays    map[string]*clientReplayLock
-	historyMus    map[string]*sync.Mutex
-	mu            sync.Mutex
+
+	recoveryMu      sync.Mutex
+	started         bool
+	recoveryPending bool
+	recovered       map[[2]string]bool
+
+	replays    map[*Client]*clientReplayLock
+	runReplays map[string]*clientReplayLock
+	historyMus map[string]*sync.Mutex
+	mu         sync.Mutex
 }
 
 // NewAgentHandler 创建 Agent 消息处理器
@@ -433,16 +438,35 @@ const staleRunTTL = 30 * time.Minute
 
 // Start restores queued and interrupted runs after the runtime process starts.
 func (h *AgentHandler) Start() {
-	h.mu.Lock()
-	if h.started {
-		h.mu.Unlock()
+	h.recoverRuns(false)
+}
+
+func (h *AgentHandler) recoverRuns(retryOnly bool) {
+	// Serialize retries without holding h.mu during disk I/O. A partial
+	// scan must not permanently mark startup complete or re-queue healthy
+	// runs which were already resumed or cancelled.
+	h.recoveryMu.Lock()
+	defer h.recoveryMu.Unlock()
+	if h.started || (retryOnly && !h.recoveryPending) {
 		return
 	}
-	h.started = true
-	h.mu.Unlock()
-
+	runs, err := h.store.RestoreableWithError()
+	h.recoveryPending = err != nil
+	if err != nil {
+		logger.Warn("websocket startup recovery incomplete", "error", err)
+		if h.recovered == nil {
+			h.recovered = make(map[[2]string]bool)
+		}
+	}
 	now := time.Now()
-	for _, persisted := range h.store.Restoreable() {
+	for _, persisted := range runs {
+		key := [2]string{persisted.SessionID, persisted.ID}
+		if h.recovered[key] {
+			continue
+		}
+		if h.recoveryPending {
+			h.recovered[key] = true
+		}
 		if runIsStale(persisted, now, staleRunTTL) {
 			h.expireStaleRun(persisted, now)
 			continue
@@ -473,8 +497,23 @@ func (h *AgentHandler) Start() {
 			runner = &sessionRunner{}
 			h.runners[persisted.SessionID] = runner
 		}
-		runner.queue = append(runner.queue, run)
+		// Chats accepted while a failed startup scan was being repaired
+		// already belong to the live runner.
+		known := runner.activeRuns[run.id] != nil
+		for _, queued := range runner.queue {
+			if queued != nil && queued.id == run.id {
+				known = true
+				break
+			}
+		}
+		if !known {
+			runner.queue = append(runner.queue, run)
+		}
 		h.mu.Unlock()
+	}
+	if !h.recoveryPending {
+		h.started = true
+		h.recovered = nil
 	}
 }
 
@@ -487,6 +526,7 @@ func (h *AgentHandler) ResumeSession(sessionID, runID string) bool {
 	if sessionID == "" {
 		return false
 	}
+	h.recoverRuns(true)
 	h.mu.Lock()
 	runner := h.runners[sessionID]
 	if runner == nil {
@@ -778,21 +818,13 @@ func (h *AgentHandler) handleCancel(client *Client, msg *Message) {
 			return
 		}
 	}
-	sessionID := strings.TrimSpace(data.SessionID)
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(msg.SessionID)
-	}
-	if sessionID == "" && client != nil {
-		sessionID = client.SessionID
-	}
-	if sessionID == "" {
-		errMsg, _ := NewMessage(TypeError, "", ErrorData{
-			Code:    "INVALID_DATA",
-			Message: "cancel requires a session id",
-		})
-		if client != nil {
-			client.TrySend(errMsg)
-		}
+	// A frame may omit its session ID for compatibility. Neither the frame
+	// nor its payload may redirect a cancellation to a different connection.
+	sessionID := client.SessionID
+	frameID, payloadID := strings.TrimSpace(msg.SessionID), strings.TrimSpace(data.SessionID)
+	if sessionID == "" || (frameID != "" && frameID != sessionID) || (payloadID != "" && payloadID != sessionID) {
+		errMsg, _ := NewMessage(TypeError, sessionID, ErrorData{Code: "INVALID_DATA", Message: "cancel requires the connected session"})
+		client.TrySend(errMsg)
 		return
 	}
 	// A run id targets that run only. Frames without one keep the session-wide
@@ -2403,17 +2435,21 @@ func (h *AgentHandler) cancelRun(client *Client, sessionID, runID, parentID stri
 func (h *AgentHandler) cancelSession(sessionID string) []*queuedRun {
 	h.mu.Lock()
 	runner := h.runners[sessionID]
+	// pending and runner.cancel are aliases of the primary run, which
+	// may itself be a child after a prior primary finished.
+	exists := h.sessionExists(sessionID)
+	primaryChild := exists && runner != nil && runner.active != nil && runner.active.child
 	var cancels []context.CancelFunc
 	var queued []*queuedRun
 	var cancelled []*queuedRun
 	if runner != nil {
 		ensureRunnerMaps(runner)
-		runner.cancelled = true
-		if runner.active != nil {
+		runner.cancelled = !primaryChild
+		if runner.active != nil && !primaryChild {
 			cancelled = append(cancelled, runner.active)
 		}
 		for id, active := range runner.activeRuns {
-			if active != nil && active.child {
+			if exists && active != nil && active.child {
 				continue
 			}
 			if active != runner.active {
@@ -2424,22 +2460,37 @@ func (h *AgentHandler) cancelSession(sessionID string) []*queuedRun {
 				cancels = append(cancels, cancel)
 			}
 		}
-		if runner.cancel != nil {
+		if runner.cancel != nil && !primaryChild {
 			cancels = append(cancels, runner.cancel)
 		}
 		if runner.planCancel != nil {
 			cancels = append(cancels, runner.planCancel)
 			runner.planCancel = nil
 		}
-		queued = append(queued, runner.queue...)
-		runner.queue = nil
+		kept := runner.queue[:0]
+		for _, run := range runner.queue {
+			if exists && run != nil && run.child {
+				// A result handoff waits for the main run to finish. The
+				// cancelled foreground planner cannot release it afterwards.
+				run.planned = true
+				run.parallel = false
+				run.planning = false
+				kept = append(kept, run)
+			} else if run != nil {
+				queued = append(queued, run)
+			}
+		}
+		clear(runner.queue[len(kept):])
+		runner.queue = kept
 	}
-	if cancel := h.pending[sessionID]; cancel != nil {
+	if cancel := h.pending[sessionID]; cancel != nil && !primaryChild {
 		cancels = append(cancels, cancel)
 	}
-	delete(h.pending, sessionID)
+	if !primaryChild {
+		delete(h.pending, sessionID)
+	}
 	h.clearTaskWaitsLocked(sessionID)
-	if !h.sessionExists(sessionID) {
+	if !exists {
 		delete(h.cancelledWork, sessionID)
 		delete(h.historyMus, sessionID)
 		if !runnerHasActive(runner) {
