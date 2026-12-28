@@ -127,25 +127,7 @@ func (s *Server) initProactiveBehavior() {
 				}
 				q.SetBackgroundBudget(bgCfg)
 			}
-			s.agent.SetProactivePauseChecker(func(taskID string, _ int64) (string, bool) {
-				checkCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				binding, err := store.GetProactiveTaskBinding(checkCtx, taskID)
-				if err != nil {
-					return "", false
-				}
-				if binding.PauseRequested {
-					return "proactive pause requested", true
-				}
-				canResume, rErr := store.CanResumeSnapshot(checkCtx, binding.ScopeID, binding.SnapshotSeq, time.Now().UTC())
-				if !canResume {
-					if rErr != nil {
-						return rErr.Error(), true
-					}
-					return "intent expired or unauthorized", true
-				}
-				return "", false
-			})
+			s.agent.SetProactivePauseChecker(proactivePauseChecker(store, scopeID, kit.Queue()))
 			if err := s.agent.StartAutonomy(ctx); err != nil {
 				logger.Warn("proactive autonomy worker pool start skipped", "error", err)
 			}
@@ -161,6 +143,48 @@ func (s *Server) initProactiveBehavior() {
 			go s.syncProposalsToQueue(ctx, store, scopeID)
 		}
 	}
+}
+
+func proactivePauseChecker(store *behavior.Store, scopeID string, q *autonomy.TaskQueue) func(string, int64) (string, bool) {
+	return func(taskID string, generation int64) (string, bool) {
+		reason := proactivePauseReason(store, scopeID, taskID)
+		if reason == "" {
+			return "", false
+		}
+
+		// The durable loop has already checkpointed before this call boundary.
+		// Suspend the current claim now: returning just a pause error lets the
+		// worker retry it as a failure before the next reconciliation tick.
+		// Suspension retains the checkpoint and fences late writes and settlement.
+		if q == nil {
+			return reason, true
+		}
+		task, ok := q.Get(taskID)
+		if !ok || task.State != autonomy.TaskInProgress || task.ExecutionGeneration != generation ||
+			task.IntentSeq <= 0 || task.Metadata["proposal_id"] == "" {
+			return reason, true
+		}
+		if err := q.SuspendProactive(taskID, reason, task.IntentSeq); err != nil {
+			logger.Warn("proactive checkpoint suspension failed", "task", taskID, "error", err)
+		}
+		return reason, true
+	}
+}
+
+func proactivePauseReason(store *behavior.Store, scopeID, taskID string) string {
+	checkCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	binding, err := store.GetProactiveTaskBinding(checkCtx, taskID)
+	if err != nil || binding.ScopeID != scopeID || binding.State != behavior.TaskBindingRunning {
+		return "proactive grant binding unavailable"
+	}
+	if binding.PauseRequested || binding.NeedsRevalidation {
+		return "proactive pause requested"
+	}
+	if ok, err := store.CanResumeSnapshot(checkCtx, binding.ScopeID, binding.SnapshotSeq, time.Now().UTC()); err != nil || !ok {
+		return "intent expired or unauthorized"
+	}
+	return ""
 }
 
 func (s *Server) closeProactiveBehavior() error {
@@ -191,8 +215,8 @@ func (s *Server) recordBehaviorUserActivity() {
 }
 
 func (s *Server) behaviorActivityState(now time.Time) string {
-	if s == nil {
-		return "idle"
+	if s == nil || now.IsZero() {
+		return "unknown"
 	}
 	if last := s.behaviorLastChatUnix.Load(); last > 0 {
 		if now.Sub(time.Unix(0, last).UTC()) < 30*time.Second {
@@ -208,12 +232,14 @@ type proactiveReconcileOptions struct {
 	MaxTokens     int
 	MaxActiveTime time.Duration
 	WorthFn       behavior.WorthSendingFunc
+	retired       map[string]string // last successful closes, scoped to this sync loop
 }
 
 func (s *Server) syncProposalsToQueue(ctx context.Context, store *behavior.Store, scopeID string) {
 	if store == nil || s.agent == nil || s.agent.Autonomy() == nil {
 		return
 	}
+	retired := make(map[string]string)
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -230,6 +256,7 @@ func (s *Server) syncProposalsToQueue(ctx context.Context, store *behavior.Store
 				ActivityState: s.behaviorActivityState(now),
 				MaxActiveTime: 5 * time.Minute,
 				WorthFn:       s.productionRecommendationWorthGate(),
+				retired:       retired,
 			}
 			if s.agent.Config() != nil {
 				bcfg := s.agent.Config().Get().Behavior
@@ -240,8 +267,9 @@ func (s *Server) syncProposalsToQueue(ctx context.Context, store *behavior.Store
 					opts.MaxTokens = *bcfg.DailyTokenLimit
 				}
 			}
-			reconcileProactiveTasksAndRecommendations(ctx, store, q, scopeID, now, opts)
-			s.deliverEligibleOutOfApp(ctx, store, scopeID, now)
+			if reconcileProactiveTasksAndRecommendations(ctx, store, q, scopeID, now, opts) {
+				s.deliverEligibleOutOfApp(ctx, store, scopeID, now)
+			}
 		}
 	}
 }
@@ -253,16 +281,40 @@ func reconcileProactiveTasksAndRecommendations(
 	scopeID string,
 	now time.Time,
 	opts proactiveReconcileOptions,
-) {
+) bool {
 	if store == nil || q == nil {
-		return
+		return false
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	activityState := strings.TrimSpace(opts.ActivityState)
-	if activityState == "" {
-		activityState = "idle"
+
+	// A proposal outlives the in-memory queue. Retire its exact occurrence
+	// before submitting work, including expired rows absent from ListProposals.
+	// Suspended tasks must retain the proposal for an authorized resume.
+	done := q.ListByState(autonomy.TaskDone)
+	retired := make(map[string]string)
+	for _, tasks := range [][]*autonomy.QueueTask{q.ListByState(autonomy.TaskBlocked), q.ListByState(autonomy.TaskExpired), done} {
+		for _, task := range tasks {
+			if task == nil || task.IntentSeq <= 0 {
+				continue
+			}
+			id := task.Metadata["proposal_id"]
+			if id == "" {
+				continue
+			}
+			if opts.retired[task.ID] != id {
+				b, err := store.GetProactiveTaskBinding(ctx, task.ID)
+				if err != nil || b.ScopeID != scopeID || b.ProposalID != id {
+					continue
+				}
+				if err := store.CloseProposal(ctx, scopeID, id); err != nil {
+					continue
+				}
+			}
+			retired[task.ID] = id
+		}
 	}
 
 	headSnap, hasHeadSnap, _ := store.LatestSnapshot(ctx, scopeID, now)
@@ -297,17 +349,9 @@ func reconcileProactiveTasksAndRecommendations(
 				if taskOpts.MaxActiveTime == 0 || taskOpts.MaxActiveTime > 60*time.Second {
 					taskOpts.MaxActiveTime = 60 * time.Second
 				}
-				if taskOpts.MaxTokens > 0 {
-					capTokens := taskOpts.MaxTokens / 4
-					if capTokens > 24000 {
-						capTokens = 24000
-					}
-					if capTokens < 4000 {
-						capTokens = taskOpts.MaxTokens
-					}
-					if capTokens < taskOpts.MaxTokens {
-						taskOpts.MaxTokens = capTokens
-					}
+				if limit := taskOpts.MaxTokens; limit > 0 {
+					// Keep a useful floor without expanding a smaller hard cap.
+					taskOpts.MaxTokens = min(limit, 24000, max(4000, limit/4))
 				} else {
 					taskOpts.MaxTokens = 24000
 				}
@@ -326,12 +370,18 @@ func reconcileProactiveTasksAndRecommendations(
 			if err != nil || task == nil {
 				continue
 			}
+			if task.State == autonomy.TaskBlocked || task.State == autonomy.TaskExpired || task.State == autonomy.TaskDone {
+				// The task may have terminated since we took the queue snapshot.
+				delete(retired, task.ID)
+				continue
+			}
 
 			existing, bindErr := store.GetProactiveTaskBinding(ctx, task.ID)
 			if bindErr != nil && !errors.Is(bindErr, sql.ErrNoRows) {
 				continue
 			}
-			if bindErr == nil && (existing.State == behavior.TaskBindingCompleted || existing.State == behavior.TaskBindingSuspended) {
+			if bindErr == nil && (existing.ScopeID != scopeID || existing.ProposalID != prop.ProposalID ||
+				existing.State != behavior.TaskBindingRunning || existing.PauseRequested || existing.NeedsRevalidation) {
 				continue
 			}
 
@@ -358,6 +408,14 @@ func reconcileProactiveTasksAndRecommendations(
 				GrantGeneration: grantGen,
 				State:           behavior.TaskBindingRunning,
 			}, now)
+		}
+	}
+
+	if opts.retired != nil {
+		// Bound the cache to tasks still retained by this queue.
+		clear(opts.retired)
+		for taskID, proposalID := range retired {
+			opts.retired[taskID] = proposalID
 		}
 	}
 
@@ -404,32 +462,43 @@ func reconcileProactiveTasksAndRecommendations(
 			continue
 		}
 		binding, err := store.GetProactiveTaskBinding(ctx, task.ID)
-		if err != nil || binding.ScopeID != scopeID || binding.State == behavior.TaskBindingCompleted {
+		if err != nil || binding.ScopeID != scopeID || binding.State == behavior.TaskBindingCompleted ||
+			task.IntentSeq <= 0 || binding.ProposalID == "" || binding.ProposalID != task.Metadata["proposal_id"] {
 			continue
 		}
 		matched, headSeq, err := store.MatchProposalHead(ctx, scopeID, binding.ProposalID, now)
-		if err != nil || !matched || headSeq <= binding.SnapshotSeq {
+		if err != nil || !matched || !hasHeadSnap || headSnap.Seq != headSeq ||
+			headSeq <= uint64(task.IntentSeq) || headSeq < binding.SnapshotSeq {
+			continue
+		}
+
+		// Persist the new binding before the worker can claim the task. Otherwise
+		// the worker can see the old pause and immediately suspend the new intent.
+		if headSeq > binding.SnapshotSeq {
+			binding.SnapshotSeq = headSeq
+			binding.State = behavior.TaskBindingRunning
+			binding.PauseRequested = false
+			binding.NeedsRevalidation = false
+			binding.GrantSource = headSnap.Source
+			binding.GrantDeviceID = headSnap.DeviceID
+			binding.GrantGeneration = headSnap.GrantGeneration
+			if err := store.BindProactiveTask(ctx, binding, now); err != nil {
+				continue
+			}
+		} else if binding.State != behavior.TaskBindingRunning || binding.PauseRequested || binding.NeedsRevalidation {
+			// An interrupted resume may have committed only the binding. Never
+			// clear a newer pause when retrying that queue transition.
 			continue
 		}
 		if err := q.ResumeProactive(task.ID, int64(headSeq)); err != nil {
 			continue
 		}
-		binding.SnapshotSeq = headSeq
-		binding.State = behavior.TaskBindingRunning
-		binding.PauseRequested = false
-		binding.NeedsRevalidation = false
-		if hasHeadSnap && headSnap.Seq == headSeq {
-			binding.GrantSource = headSnap.Source
-			binding.GrantDeviceID = headSnap.DeviceID
-			binding.GrantGeneration = headSnap.GrantGeneration
-		}
-		_ = store.BindProactiveTask(ctx, binding, now)
 	}
 
 	// 2. Stage recommendations for newly completed bound proactive tasks.
 	// StageRecommendation runs BEFORE marking TaskBindingCompleted so a transient
 	// staging failure retries cleanly on the next tick instead of losing results.
-	for _, task := range q.ListByState(autonomy.TaskDone) {
+	for _, task := range done {
 		if task == nil || task.ID == "" {
 			continue
 		}
@@ -505,22 +574,35 @@ func reconcileProactiveTasksAndRecommendations(
 	}
 
 	// 3. Evaluate held/eligible recommendations through the three gates.
-	worthFn := opts.WorthFn
-	if worthFn == nil {
-		worthFn = defaultRecommendationWorthGate
+	// Returning an error from the callback rolls back SQLite and can leave
+	// an old Eligible row deliverable. Hold it until gate inputs change.
+	worthFn := func(c context.Context, rec behavior.Recommendation) (bool, error) {
+		if opts.WorthFn == nil {
+			return false, nil
+		}
+		ok, err := opts.WorthFn(c, rec)
+		if err != nil {
+			logger.Warn("proactive worth check unavailable, holding recommendation")
+			return false, nil
+		}
+		return ok, nil
 	}
 	activityFn := func(activity string) bool {
-		return activity != "dnd" && activity != "busy"
+		return activity == "idle"
 	}
 	for _, state := range []string{behavior.RecStateHeld, behavior.RecStateEligible} {
 		recs, err := store.ListRecommendations(ctx, scopeID, state)
 		if err != nil {
-			continue
+			return false
 		}
 		for _, rec := range recs {
-			_, _ = store.EvaluateRecommendation(ctx, scopeID, rec.RecommendationID, activityState, "v1", worthFn, activityFn, now)
+			// Re-evaluate eligibility cached before strict provider decisions.
+			if _, err := store.EvaluateRecommendation(ctx, scopeID, rec.RecommendationID, activityState, "v2", worthFn, activityFn, now); err != nil {
+				return false
+			}
 		}
 	}
+	return true
 }
 
 func (s *Server) productionRecommendationWorthGate() behavior.WorthSendingFunc {
@@ -529,12 +611,16 @@ func (s *Server) productionRecommendationWorthGate() behavior.WorthSendingFunc {
 		if err != nil || !ok {
 			return false, err
 		}
-		if s == nil || s.agent == nil || s.agent.Provider() == nil {
-			return true, nil
+		if s == nil || s.agent == nil {
+			return false, errors.New("worth gate: agent unavailable")
+		}
+		p := s.agent.Provider()
+		if p == nil {
+			return false, errors.New("worth gate: provider unavailable")
 		}
 		evalCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		resp, callErr := s.agent.Provider().Chat(evalCtx, []provider.Message{
+		resp, callErr := p.Chat(evalCtx, []provider.Message{
 			{
 				Role:    "system",
 				Content: "Decide if this proactive recommendation answers a real user need or provides genuinely useful, actionable findings worth delivering. Reply strictly YES or NO.",
@@ -547,11 +633,13 @@ func (s *Server) productionRecommendationWorthGate() behavior.WorthSendingFunc {
 		if callErr != nil {
 			return false, callErr
 		}
+		if err := evalCtx.Err(); err != nil {
+			return false, err
+		}
 		if resp == nil {
 			return false, errors.New("worth gate: empty provider response")
 		}
-		ans := strings.ToUpper(strings.TrimSpace(resp.Content))
-		return strings.HasPrefix(ans, "YES"), nil
+		return strings.EqualFold(strings.TrimSpace(resp.Content), "YES"), nil
 	}
 }
 
