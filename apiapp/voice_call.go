@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"net"
 	"sync"
 	"time"
 
@@ -28,30 +29,66 @@ type voiceInput struct {
 	PCM        []byte `json:"-"`
 }
 
-func readVoice(ctx context.Context, ws *websocket.Conn, in chan<- voiceInput) {
+const (
+	voiceReadTimeout = 12 * time.Second
+	voiceInputWait   = 250 * time.Millisecond
+)
+
+func readVoice(ctx context.Context, ws *websocket.Conn, in chan<- voiceInput) string {
+	// Gorilla handles ping frames inside ReadMessage. Renew the deadline
+	// even when a live client has no application frames to send.
+	pong := ws.PingHandler()
+	ws.SetPingHandler(func(data string) error {
+		if err := ws.SetReadDeadline(time.Now().Add(voiceReadTimeout)); err != nil {
+			return err
+		}
+		return pong(data)
+	})
 	var seq uint32
 	for {
-		ws.SetReadDeadline(time.Now().Add(12 * time.Second))
+		ws.SetReadDeadline(time.Now().Add(voiceReadTimeout))
 		kind, data, err := ws.ReadMessage()
 		if err != nil {
-			return
+			var timeout net.Error
+			switch {
+			case ctx.Err() != nil:
+				return "context_done"
+			case websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway):
+				return "peer_closed"
+			case errors.As(err, &timeout) && timeout.Timeout():
+				return "read_timeout"
+			default:
+				return "read_failed"
+			}
 		}
 		var e voiceInput
 		if kind == websocket.BinaryMessage {
 			if len(data) != micSize+4 || binary.BigEndian.Uint32(data) != seq {
-				return
+				return "invalid_pcm"
 			}
 			seq++
 			e.PCM = data[4:]
 		} else if json.Unmarshal(data, &e) != nil || (e.Type != "interrupt" && e.Type != "played" && e.Type != "mute") {
-			return // Includes hangup. No replay after disconnect.
+			return "invalid_control"
 		}
 		select {
 		case in <- e:
+			continue
 		case <-ctx.Done():
-			return
+			return "context_done"
 		default:
-			return
+		}
+		// A tunnel can deliver several audio frames together. Keep the
+		// original queue bound and allow its consumer to catch up briefly.
+		timer := time.NewTimer(voiceInputWait)
+		select {
+		case in <- e:
+			timer.Stop()
+		case <-ctx.Done():
+			timer.Stop()
+			return "context_done"
+		case <-timer.C:
+			return "input_backpressure"
 		}
 	}
 }
@@ -106,7 +143,11 @@ func runVoice(ctx context.Context, cancel context.CancelFunc, ws *websocket.Conn
 	updates := make(chan voiceEvent, 16)
 	audio := make(chan voiceAudio)
 	launch := func(f func()) { workers.Add(1); go func() { defer workers.Done(); f() }() }
-	launch(func() { defer cancel(); readVoice(ctx, ws, input) })
+	launch(func() {
+		defer cancel()
+		reason := readVoice(ctx, ws, input)
+		logger.Info("voice websocket read ended", "reason", reason)
+	})
 	send := func(e voiceEvent) {
 		ws.SetWriteDeadline(time.Now().Add(time.Second))
 		if ws.WriteJSON(e) != nil {
@@ -114,6 +155,9 @@ func runVoice(ctx context.Context, cancel context.CancelFunc, ws *websocket.Conn
 		}
 	}
 	send(voiceEvent{Type: "ready"})
+	if ctx.Err() == nil {
+		logger.Info("voice websocket ready")
+	}
 	var detector voiceDetector
 	var gen, seq, playing, running uint32
 	var paused, started bool
