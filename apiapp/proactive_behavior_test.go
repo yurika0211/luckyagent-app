@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +21,7 @@ type testBehaviorModel struct{ now time.Time }
 
 func (m testBehaviorModel) Recognize(_ context.Context, batch behavior.BehaviorBatch) (behavior.IntentSnapshot, error) {
 	return behavior.IntentSnapshot{
-		SnapshotID:         "snap-http-1",
+		SnapshotID:         "snap-http-" + batch.BatchID,
 		SourceBatchID:      batch.BatchID,
 		ScopeID:            batch.ScopeID,
 		ValidUntil:         m.now.Add(time.Hour),
@@ -207,8 +208,15 @@ func newProactiveSnapshot(t *testing.T, now time.Time) *behavior.Store {
 	if err := store.SetDeviceGrant(ctx, "default", "own_focus", "desk-1", 1, true, false, now.Format(time.RFC3339Nano)); err != nil {
 		t.Fatalf("SetDeviceGrant: %v", err)
 	}
+	publishTestIntent(t, store, "ev-auto-1", now)
+	return store
+}
+
+func publishTestIntent(t *testing.T, store *behavior.Store, eventID string, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
 	if _, err := store.InsertEvent(ctx, behavior.BehaviorEvent{
-		EventID:         "ev-auto-1",
+		EventID:         eventID,
 		DeviceID:        "desk-1",
 		Source:          "own_focus",
 		ScopeID:         "default",
@@ -235,7 +243,6 @@ func newProactiveSnapshot(t *testing.T, now time.Time) *behavior.Store {
 	if err != nil || !published {
 		t.Fatalf("Publish: published=%v err=%v", published, err)
 	}
-	return store
 }
 
 func TestReconcileProactiveTasksAndRecommendations(t *testing.T) {
@@ -452,7 +459,7 @@ func TestProactivePauseCheckerRequiresLiveBinding(t *testing.T) {
 	now := time.Now().UTC()
 	ctx := context.Background()
 	store := newProactiveSnapshot(t, now)
-	check := proactivePauseChecker(store, "default")
+	check := proactivePauseChecker(store, "default", nil)
 	if _, pause := check("absent", 1); !pause {
 		t.Fatal("missing binding was accepted")
 	}
@@ -463,7 +470,7 @@ func TestProactivePauseCheckerRequiresLiveBinding(t *testing.T) {
 	if reason, pause := check(b.TaskID, 1); pause {
 		t.Fatal(reason)
 	}
-	if _, pause := proactivePauseChecker(store, "other")(b.TaskID, 1); !pause {
+	if _, pause := proactivePauseChecker(store, "other", nil)(b.TaskID, 1); !pause {
 		t.Fatal("unrelated scope was accepted")
 	}
 	if err := store.RequestProactivePause(ctx, b.TaskID, now); err != nil {
@@ -477,5 +484,264 @@ func TestProactivePauseCheckerRequiresLiveBinding(t *testing.T) {
 	}
 	if _, pause := check(b.TaskID, 1); !pause {
 		t.Fatal("unavailable database was accepted")
+	}
+}
+
+func TestProactivePauseWorkerRetainsProposal(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	store := newProactiveSnapshot(t, now)
+	prop, ok, err := store.OpportunityAt(ctx, "default", 1, behavior.Intent{
+		Project: "luckyagent", Goal: "check", Question: "verify?", AcceptanceCriteria: []string{"ok"}, Action: behavior.ActionInvestigate,
+	}, now)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	// Only the resumed worker may contact this local provider. The two replies
+	// cover the investigation and the independent completion check.
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		reply := "The fixture is ready."
+		if calls.Add(1) == 2 {
+			reply = `{"status":"complete","reason":"checked","evidence":["The fixture is ready."]}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": reply}, "finish_reason": "stop"}}})
+	}))
+	t.Cleanup(upstream.Close)
+	mgr, err := config.NewManagerWithDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range map[string]string{"provider": "openai", "api_base": upstream.URL, "api_key": "sk-test", "model": "gpt-test"} {
+		if err := mgr.Set(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, err := appboot.New(mgr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+	if err := a.SetSandboxMode("dev"); err != nil {
+		t.Fatal(err)
+	}
+	q := a.Autonomy().Queue()
+	policy := autonomy.DefaultRunPolicy()
+	policy.RetryInitial, policy.RetryMax = time.Millisecond, time.Millisecond
+	q.SetRunPolicy(policy)
+	opts := proactiveReconcileOptions{ActivityState: "idle", TaskValidity: time.Minute, MaxTokens: 8000, retired: make(map[string]string)}
+	reconcile := func() { reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", now, opts) }
+	reconcile()
+	tasks := q.ListAll()
+	if len(tasks) != 1 {
+		t.Fatalf("expected one task, got %d", len(tasks))
+	}
+	task := tasks[0]
+	check := proactivePauseChecker(store, "default", q)
+	if reason, paused := check(task.ID, task.ExecutionGeneration); paused {
+		t.Fatal(reason)
+	}
+	a.SetProactivePauseChecker(check)
+	if err := store.RequestProactivePause(ctx, task.ID, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exercise the real durable loop and queue settlement without the periodic
+	// reconciler. An outstanding pause must not turn into four failed attempts.
+	runWorker := func() {
+		t.Helper()
+		pool := a.Autonomy().Pool()
+		if err := pool.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := pool.Stop(); err != nil {
+				t.Error(err)
+			}
+		}()
+		timeout := time.After(10 * time.Second)
+		for i := 0; i <= policy.MaxRetries; i++ {
+			select {
+			case result := <-pool.Results():
+				current, _ := q.Get(task.ID)
+				t.Logf("checkpoint %d: state=%s retries=%d", i+1, current.State, current.Retries)
+				if result.TaskID != task.ID {
+					t.Fatal("unexpected task")
+				}
+				if current.State != autonomy.TaskReady {
+					return
+				}
+			case <-timeout:
+				t.Fatal("worker did not settle")
+			}
+		}
+	}
+	runWorker()
+	if calls.Load() != 0 {
+		t.Fatal("worker called provider while paused")
+	}
+	reconcile()
+	reconcile()
+	paused, _ := q.Get(task.ID)
+	open, err := store.ListProposals(ctx, "default", true)
+	if err != nil || len(open) != 1 || open[0].ProposalID != prop.ProposalID {
+		t.Errorf("paused proposal lost: open=%d err=%v", len(open), err)
+	}
+	if paused.State != autonomy.TaskSuspended || paused.Retries != 0 || paused.Attempts != 1 || len(paused.Checkpoint) == 0 {
+		t.Fatalf("pause state=%s retries=%d attempts=%d checkpoint=%d", paused.State, paused.Retries, paused.Attempts, len(paused.Checkpoint))
+	}
+	if got := q.Pull("late"); got != nil {
+		t.Fatal("paused task was reclaimed")
+	}
+	if _, pause := check(task.ID, task.ExecutionGeneration); !pause {
+		t.Error("old worker passed pause guard")
+	}
+	if got, _ := q.Get(task.ID); got.ExecutionGeneration != paused.ExecutionGeneration {
+		t.Fatal("repeat pause advanced generation")
+	}
+
+	now = now.Add(time.Second)
+	publishTestIntent(t, store, "ev-resume", now)
+	if err := store.SetDeviceGrant(ctx, "default", "own_focus", "desk-1", 1, true, true, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if got, _ := q.Get(task.ID); got.State != autonomy.TaskSuspended || got.ExecutionGeneration != paused.ExecutionGeneration {
+		t.Fatal("a matching but unauthorized head woke the worker")
+	}
+	if err := store.SetDeviceGrant(ctx, "default", "own_focus", "desk-1", 1, true, false, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	reconcile()
+	resumed, _ := q.Get(task.ID)
+	if resumed.State != autonomy.TaskReady || resumed.IntentSeq != 2 || resumed.Retries != 0 || !bytes.Equal(resumed.Checkpoint, paused.Checkpoint) {
+		t.Fatal("new authorized snapshot did not resume the same checkpoint")
+	}
+	if reason, pause := check(task.ID, resumed.ExecutionGeneration); pause {
+		t.Fatal(reason)
+	}
+	runWorker()
+	// After verification the agent can also start an asynchronous session recap.
+	if n := calls.Load(); n < 2 || n > 3 {
+		t.Fatalf("provider calls=%d, want answer, verification and optional recap", n)
+	}
+	reconcile()
+	reconcile()
+	if open, err := store.ListProposals(ctx, "default", true); err != nil || len(open) != 0 {
+		t.Fatalf("completed proposal not retired: %d %v", len(open), err)
+	}
+	if got, _ := q.Get(task.ID); got.State != autonomy.TaskDone || !got.Verified || got.Result != "The fixture is ready." ||
+		got.Attempts != 2 || got.Retries != 0 || len(q.ListAll()) != 1 {
+		t.Fatal("completion was not idempotent")
+	}
+}
+
+func TestProactivePauseDoesNotMaskExecutionFailures(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	store := newProactiveSnapshot(t, now)
+	q := autonomy.NewTaskQueue(8)
+	// Keep the production retry count but remove wall-clock backoff from the test.
+	policy := autonomy.DefaultRunPolicy()
+	policy.RetryInitial, policy.RetryMax = time.Nanosecond, time.Nanosecond
+	q.SetRunPolicy(policy)
+	if _, ok, err := store.OpportunityAt(ctx, "default", 1, behavior.Intent{
+		Project: "luckyagent", Goal: "check", Question: "verify?", AcceptanceCriteria: []string{"ok"}, Action: behavior.ActionInvestigate,
+	}, now); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	sync := func() {
+		reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", now, proactiveReconcileOptions{ActivityState: "idle"})
+	}
+	sync()
+	check := proactivePauseChecker(store, "default", q)
+	stale := proactivePauseChecker(store, "other", q)
+	for i := 0; i <= policy.MaxRetries; i++ {
+		task := q.Pull("worker")
+		if task == nil {
+			t.Fatalf("missing attempt %d", i+1)
+		}
+		if _, pause := stale(task.ID, task.ExecutionGeneration+1); !pause {
+			t.Fatal("wrong scope authorized")
+		}
+		if reason, pause := check(task.ID, task.ExecutionGeneration); pause {
+			t.Fatal(reason)
+		}
+		if err := autonomy.NewExecution(q, task).Finish(&autonomy.WorkerResult{Error: errors.New("worker failure")}, false); err != nil {
+			t.Fatal(err)
+		}
+		want := autonomy.TaskReady
+		if i == policy.MaxRetries {
+			want = autonomy.TaskBlocked
+			stale(task.ID, task.ExecutionGeneration) // a late gate cannot revive a terminal task
+		}
+		got, _ := q.Get(task.ID)
+		if got.State != want || got.Retries != i+1 {
+			t.Fatalf("failure %d: state=%s retries=%d", i+1, got.State, got.Retries)
+		}
+	}
+	sync()
+	if open, err := store.ListProposals(ctx, "default", true); err != nil || len(open) != 0 {
+		t.Fatalf("terminal failure not retired: open=%d err=%v", len(open), err)
+	}
+}
+
+func TestProactiveResumeAfterBindingCommit(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	store := newProactiveSnapshot(t, now)
+	prop, ok, err := store.OpportunityAt(ctx, "default", 1, behavior.Intent{
+		Project: "luckyagent", Goal: "check", Question: "verify?", AcceptanceCriteria: []string{"ok"}, Action: behavior.ActionInvestigate,
+	}, now)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	q := autonomy.NewTaskQueue(8)
+	sync := func() {
+		reconcileProactiveTasksAndRecommendations(ctx, store, q, "default", now, proactiveReconcileOptions{ActivityState: "idle"})
+	}
+	sync()
+	tasks := q.ListAll()
+	if len(tasks) != 1 {
+		t.Fatalf("got %d tasks", len(tasks))
+	}
+	task := tasks[0]
+	if err := q.SuspendProactive(task.ID, "checkpoint", 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an interruption after committing the newer binding but before
+	// resuming the queue. A newly requested pause must win over recovery.
+	now = now.Add(time.Second)
+	publishTestIntent(t, store, "ev-interrupted", now)
+	binding, err := store.GetProactiveTaskBinding(ctx, task.ID)
+	if err != nil || binding.ProposalID != prop.ProposalID {
+		t.Fatal("missing binding")
+	}
+	binding.SnapshotSeq = 2
+	if err := store.BindProactiveTask(ctx, binding, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RequestProactivePause(ctx, task.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	if got, _ := q.Get(task.ID); got.State != autonomy.TaskSuspended {
+		t.Fatal("resume cleared a newer pause")
+	}
+	// Recreate just the committed, authorized binding with no pending pause.
+	if err := store.BindProactiveTask(ctx, binding, now); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	sync()
+	if got, _ := q.Get(task.ID); got.State != autonomy.TaskReady || got.IntentSeq != 2 || got.ExecutionGeneration != task.ExecutionGeneration+2 {
+		t.Fatalf("interrupted resume did not finish exactly once: state=%s intent=%d generation=%d", got.State, got.IntentSeq, got.ExecutionGeneration)
 	}
 }

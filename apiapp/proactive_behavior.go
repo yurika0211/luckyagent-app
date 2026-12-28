@@ -127,7 +127,7 @@ func (s *Server) initProactiveBehavior() {
 				}
 				q.SetBackgroundBudget(bgCfg)
 			}
-			s.agent.SetProactivePauseChecker(proactivePauseChecker(store, scopeID))
+			s.agent.SetProactivePauseChecker(proactivePauseChecker(store, scopeID, kit.Queue()))
 			if err := s.agent.StartAutonomy(ctx); err != nil {
 				logger.Warn("proactive autonomy worker pool start skipped", "error", err)
 			}
@@ -145,26 +145,46 @@ func (s *Server) initProactiveBehavior() {
 	}
 }
 
-func proactivePauseChecker(store *behavior.Store, scopeID string) func(string, int64) (string, bool) {
-	return func(taskID string, _ int64) (string, bool) {
-		checkCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		binding, err := store.GetProactiveTaskBinding(checkCtx, taskID)
-		if err != nil || binding.ScopeID != scopeID || binding.State != behavior.TaskBindingRunning {
-			return "proactive grant binding unavailable", true
+func proactivePauseChecker(store *behavior.Store, scopeID string, q *autonomy.TaskQueue) func(string, int64) (string, bool) {
+	return func(taskID string, generation int64) (string, bool) {
+		reason := proactivePauseReason(store, scopeID, taskID)
+		if reason == "" {
+			return "", false
 		}
-		if binding.PauseRequested || binding.NeedsRevalidation {
-			return "proactive pause requested", true
+
+		// The durable loop has already checkpointed before this call boundary.
+		// Suspend the current claim now: returning just a pause error lets the
+		// worker retry it as a failure before the next reconciliation tick.
+		// Suspension retains the checkpoint and fences late writes and settlement.
+		if q == nil {
+			return reason, true
 		}
-		canResume, rErr := store.CanResumeSnapshot(checkCtx, binding.ScopeID, binding.SnapshotSeq, time.Now().UTC())
-		if !canResume {
-			if rErr != nil {
-				return rErr.Error(), true
-			}
-			return "intent expired or unauthorized", true
+		task, ok := q.Get(taskID)
+		if !ok || task.State != autonomy.TaskInProgress || task.ExecutionGeneration != generation ||
+			task.IntentSeq <= 0 || task.Metadata["proposal_id"] == "" {
+			return reason, true
 		}
-		return "", false
+		if err := q.SuspendProactive(taskID, reason, task.IntentSeq); err != nil {
+			logger.Warn("proactive checkpoint suspension failed", "task", taskID, "error", err)
+		}
+		return reason, true
 	}
+}
+
+func proactivePauseReason(store *behavior.Store, scopeID, taskID string) string {
+	checkCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	binding, err := store.GetProactiveTaskBinding(checkCtx, taskID)
+	if err != nil || binding.ScopeID != scopeID || binding.State != behavior.TaskBindingRunning {
+		return "proactive grant binding unavailable"
+	}
+	if binding.PauseRequested || binding.NeedsRevalidation {
+		return "proactive pause requested"
+	}
+	if ok, err := store.CanResumeSnapshot(checkCtx, binding.ScopeID, binding.SnapshotSeq, time.Now().UTC()); err != nil || !ok {
+		return "intent expired or unauthorized"
+	}
+	return ""
 }
 
 func (s *Server) closeProactiveBehavior() error {
@@ -442,26 +462,37 @@ func reconcileProactiveTasksAndRecommendations(
 			continue
 		}
 		binding, err := store.GetProactiveTaskBinding(ctx, task.ID)
-		if err != nil || binding.ScopeID != scopeID || binding.State == behavior.TaskBindingCompleted {
+		if err != nil || binding.ScopeID != scopeID || binding.State == behavior.TaskBindingCompleted ||
+			task.IntentSeq <= 0 || binding.ProposalID == "" || binding.ProposalID != task.Metadata["proposal_id"] {
 			continue
 		}
 		matched, headSeq, err := store.MatchProposalHead(ctx, scopeID, binding.ProposalID, now)
-		if err != nil || !matched || headSeq <= binding.SnapshotSeq {
+		if err != nil || !matched || !hasHeadSnap || headSnap.Seq != headSeq ||
+			headSeq <= uint64(task.IntentSeq) || headSeq < binding.SnapshotSeq {
+			continue
+		}
+
+		// Persist the new binding before the worker can claim the task. Otherwise
+		// the worker can see the old pause and immediately suspend the new intent.
+		if headSeq > binding.SnapshotSeq {
+			binding.SnapshotSeq = headSeq
+			binding.State = behavior.TaskBindingRunning
+			binding.PauseRequested = false
+			binding.NeedsRevalidation = false
+			binding.GrantSource = headSnap.Source
+			binding.GrantDeviceID = headSnap.DeviceID
+			binding.GrantGeneration = headSnap.GrantGeneration
+			if err := store.BindProactiveTask(ctx, binding, now); err != nil {
+				continue
+			}
+		} else if binding.State != behavior.TaskBindingRunning || binding.PauseRequested || binding.NeedsRevalidation {
+			// An interrupted resume may have committed only the binding. Never
+			// clear a newer pause when retrying that queue transition.
 			continue
 		}
 		if err := q.ResumeProactive(task.ID, int64(headSeq)); err != nil {
 			continue
 		}
-		binding.SnapshotSeq = headSeq
-		binding.State = behavior.TaskBindingRunning
-		binding.PauseRequested = false
-		binding.NeedsRevalidation = false
-		if hasHeadSnap && headSnap.Seq == headSeq {
-			binding.GrantSource = headSnap.Source
-			binding.GrantDeviceID = headSnap.DeviceID
-			binding.GrantGeneration = headSnap.GrantGeneration
-		}
-		_ = store.BindProactiveTask(ctx, binding, now)
 	}
 
 	// 2. Stage recommendations for newly completed bound proactive tasks.

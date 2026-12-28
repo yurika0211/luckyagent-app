@@ -13,6 +13,12 @@ tasks keep their proposal for an authorized resume. A fresh occurrence with a
 new proposal ID is independent. Reconciliation still retries recommendation
 staging from completed queue tasks if staging failed.
 
+A pause at a worker checkpoint suspends the active queue claim without spending
+a failure retry. The saved checkpoint and proposal remain available. Resuming
+requires a newer, authorized snapshot matching that proposal. The server saves
+the binding before waking the queue. After an interruption, it retries the
+queue transition only if no new pause or revalidation is pending.
+
 The worker pauses when it cannot verify the binding or the grant. Only idle
 activity and an explicit YES from the worth check can promote a recommendation.
 A failed check persists a hold until the intent, activity or policy changes.
