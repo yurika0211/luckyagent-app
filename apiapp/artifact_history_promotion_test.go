@@ -92,6 +92,11 @@ func TestSessionHistoryOnlyAttachesDeliveredFiles(t *testing.T) {
 			t.Errorf("message %d (%s %s) attachments = %+v, want only %s at %s", i, got.Role, got.Name, got.Attachments, fileName, fileURL)
 		}
 	}
+	// The same checks on the file path and ID must hold when the tool is hidden.
+	got := fetchHistory(t, server, id, "?limit=1").Messages
+	if len(got) != 1 || len(got[0].Attachments) != 1 || got[0].Attachments[0].FileID != filepath.Base(deliveredPath) || got[0].Attachments[0].FileURL != fileURL {
+		t.Fatalf("wrong delivery on answer-only page: %+v", got)
+	}
 }
 
 func TestSessionHistoryKeepsUnifiedImageGeneration(t *testing.T) {
@@ -363,5 +368,93 @@ func TestHistoryKeepsToolAttachmentWhenTurnHasNoAnswer(t *testing.T) {
 
 	if len(messages[2].Attachments) != 1 {
 		t.Fatalf("tool row attachments = %+v, want the card preserved", messages[2].Attachments)
+	}
+}
+
+func TestSessionHistoryAnswerAtPageBoundary(t *testing.T) {
+	const id = "history-attachment-boundary"
+	const url = "/api/v1/artifacts?path=workspace%2Fdeliverables%2F0123456789abcdef.html"
+	const payload = `{"file_name":"sample.html","file_url":"` + url + `","file_size":17,"mime_type":"text/html"}`
+	s := seedHistorySession(t, id, 0)
+	sess, ok := s.agent.Sessions().Get(id)
+	if !ok {
+		t.Fatal("missing session")
+	}
+	for _, msg := range []provider.Message{
+		{Role: "user", Content: "test", Attachments: []gateway.Attachment{{FileName: "upload.txt", FileURL: "/api/v1/artifacts?path=uploads%2Fupload.txt"}}},
+		{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: "c1", Name: "file_send"}}},
+		{Role: "tool", ToolCallID: "c1", Name: "file_send", Content: payload},
+		{Role: "assistant", Content: "done"},
+	} {
+		sess.AddProviderMessage(msg)
+	}
+	for i := 0; i < 39; i++ {
+		sess.AddProviderMessage(provider.Message{Role: "user", Content: "later turn"})
+	}
+	full := fetchHistory(t, s, id, "?limit=50&include=full")
+	if len(full.Messages) != 43 || len(full.Messages[0].Attachments) != 1 || full.Messages[0].Attachments[0].FileName != "upload.txt" {
+		t.Fatal("invalid reference page or missing upload")
+	}
+	if len(full.Messages[2].Attachments) != 1 || len(full.Messages[3].Attachments) != 1 || full.Messages[3].Attachments[0].FileURL != url {
+		t.Fatal("invalid reference page")
+	}
+	for _, q := range []struct {
+		query         string
+		count, offset int
+	}{
+		{"?limit=40&include=full", 40, 0},
+		{"?limit=40", 40, 0},
+		{"?limit=1&offset=39&include=full", 1, 39},
+	} {
+		page := fetchHistory(t, s, id, q.query)
+		if page.Returned != q.count || len(page.Messages) != q.count || page.MessageCount != 43 ||
+			page.Offset != q.offset || !page.HasMore || page.Messages[0].Content != "done" {
+			t.Fatalf("%s changed page bounds", q.query)
+		}
+		if got := page.Messages[0].Attachments; len(got) != 1 || got[0].FileName != "sample.html" || got[0].FileURL != url {
+			t.Errorf("%s: got %d attachments, want same file as limit=50", q.query, len(got))
+		}
+	}
+}
+
+func TestSessionHistoryDeliveryLookbackStopsAtTurnBoundary(t *testing.T) {
+	const id = "history-attachment-turns"
+	s := seedHistorySession(t, id, 0)
+	sess, ok := s.agent.Sessions().Get(id)
+	if !ok {
+		t.Fatal("missing session")
+	}
+	const first = `{"file_name":"first.txt","file_url":"/api/v1/artifacts?path=first.txt"}`
+	const second = `{"file_name":"second.txt","file_url":"/api/v1/artifacts?path=second.txt"}`
+	sess.AddProviderMessage(provider.Message{Role: "user", Content: "files"})
+	sess.AddProviderMessage(provider.Message{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: "first", Name: "file_send"}}})
+	sess.AddProviderMessage(provider.Message{Role: "tool", ToolCallID: "first", Content: first})
+	for i := 0; i < defaultHistoryLimit; i++ {
+		sess.AddProviderMessage(provider.Message{Role: "tool", Name: "file_read", Content: `{"file_url":"/api/v1/artifacts?path=unrelated.txt"}`})
+	}
+	sess.AddProviderMessage(provider.Message{Role: "assistant", Content: "progress", ToolCalls: []provider.ToolCall{{ID: "second", Name: "file_send"}}})
+	sess.AddProviderMessage(provider.Message{Role: "tool", ToolCallID: "second", Content: second})
+	sess.AddProviderMessage(provider.Message{Role: "assistant", Content: "done"})
+	for _, limit := range []int{1, 2, 3} {
+		page := fetchHistory(t, s, id, fmt.Sprintf("?limit=%d&include=full", limit))
+		if len(page.Messages) != limit {
+			t.Fatal("wrong page length")
+		}
+		if got := page.Messages[limit-1].Attachments; len(got) != 2 || got[0].FileName != "first.txt" || got[1].FileName != "second.txt" {
+			t.Errorf("limit=%d: missing or reordered deliveries: %+v", limit, got)
+		}
+		if limit == 3 && len(page.Messages[0].Attachments) != 0 {
+			t.Error("intermediate assistant claimed the attachment")
+		}
+	}
+	sess.AddProviderMessage(provider.Message{Role: "assistant", Content: "later answer"})
+	if p := fetchHistory(t, s, id, "?limit=1"); len(p.Messages[0].Attachments) != 0 {
+		t.Error("previous answer's deliveries repeated")
+	}
+	sess.AddProviderMessage(provider.Message{Role: "tool", Name: "file_send", Content: first})
+	sess.AddProviderMessage(provider.Message{Role: "user", Content: "new turn"})
+	sess.AddProviderMessage(provider.Message{Role: "assistant", Content: "fresh"})
+	if p := fetchHistory(t, s, id, "?limit=1"); len(p.Messages[0].Attachments) != 0 {
+		t.Error("previous turn's delivery crossed user boundary")
 	}
 }

@@ -1390,7 +1390,7 @@ func (s *Server) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 	var rawMessages []provider.Message
 	var total int
 	var hasMore bool
-	var toolCallNames map[string]string
+	var prefix []provider.Message
 	if countsOnly {
 		total = sess.MessageCount()
 		if hasLimit {
@@ -1405,7 +1405,7 @@ func (s *Server) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 		}
 		if hasMore {
 			var cacheable bool
-			toolCallNames, cacheable = historyToolCallNamesBeforePage(r.Context(), sess, rawMessages, offset, total)
+			prefix, cacheable = s.historyPagePrefix(r.Context(), sess, rawMessages, offset, total)
 			if !cacheable {
 				w.Header().Del("ETag")
 				w.Header().Set("Cache-Control", "no-store")
@@ -1420,7 +1420,7 @@ func (s *Server) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 		}
 		total = len(rawMessages)
 	}
-	messages := s.historyMessagesWithOptions(rawMessages, includeFull, previewChars, toolCallNames)
+	messages := s.historyMessagesWithOptions(rawMessages, includeFull, previewChars, prefix)
 	if countsOnly {
 		messages = []sessionHistoryMessage{}
 	}
@@ -1535,7 +1535,11 @@ func historyETag(sess *session.Session, in historyETagInput) string {
 	tag := hex.EncodeToString(sum[:16])
 	if !in.CountsOnly {
 		// Refresh histories cached before the attachment rules changed.
-		tag = "v2-" + tag
+		if in.HasLimit {
+			tag = "v3-" + tag
+		} else {
+			tag = "v2-" + tag
+		}
 	}
 	return `"` + tag + `"`
 }
