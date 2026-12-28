@@ -23,6 +23,7 @@ func seedHistorySession(t *testing.T, id string, count int) *Server {
 	t.Helper()
 	agent := createTestAgent(t)
 	server := New(agent, DefaultServerConfig())
+	t.Cleanup(func() { _ = server.Stop() })
 	sess := agent.Sessions().Ensure(id)
 	for i := 0; i < count; i++ {
 		sess.AddProviderMessage(provider.Message{Role: "user", Content: fmt.Sprintf("message-%d", i)})

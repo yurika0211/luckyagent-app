@@ -56,14 +56,16 @@ func TestSessionHistoryRefreshesPreAttachmentFixETag(t *testing.T) {
 		t.Fatalf("status=%d etag=%q body=%s", current.status, current.etag, current.body)
 	}
 
-	legacyETag := strings.Replace(current.etag, `"v2-`, `"`, 1)
-	refreshed := historyGET(t, server, id, query, legacyETag)
-	if refreshed.status != http.StatusOK || refreshed.etag != current.etag {
-		t.Fatalf("legacy etag %q: status=%d etag=%q body=%s", legacyETag, refreshed.status, refreshed.etag, refreshed.body)
-	}
-	var page historyPage
-	if err := json.Unmarshal([]byte(refreshed.body), &page); err != nil || len(page.Messages) != 2 {
-		t.Fatalf("messages missing: %v %s", err, refreshed.body)
+	for _, oldPrefix := range []string{`"`, `"v2-`} {
+		legacyETag := strings.Replace(current.etag, `"v3-`, oldPrefix, 1)
+		refreshed := historyGET(t, server, id, query, legacyETag)
+		if refreshed.status != http.StatusOK || refreshed.etag != current.etag {
+			t.Fatalf("legacy etag %q: status=%d etag=%q body=%s", legacyETag, refreshed.status, refreshed.etag, refreshed.body)
+		}
+		var page historyPage
+		if err := json.Unmarshal([]byte(refreshed.body), &page); err != nil || len(page.Messages) != 2 {
+			t.Fatalf("messages missing: %v %s", err, refreshed.body)
+		}
 	}
 
 	cached := historyGET(t, server, id, query, current.etag)
@@ -133,7 +135,7 @@ func TestSessionHistoryCountsOmitsBodies(t *testing.T) {
 	if got.etag == "" {
 		t.Fatal("counts response missing etag")
 	}
-	if strings.HasPrefix(got.etag, `"v2-`) {
+	if strings.HasPrefix(got.etag, `"v`) {
 		t.Fatalf("counts response received the message history etag version: %q", got.etag)
 	}
 }
