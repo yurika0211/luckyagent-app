@@ -139,18 +139,18 @@ func TestVoiceLateASRAndRunMustDrain(t *testing.T) {
 		io.WriteString(w, `{"text":"final"}`)
 	}))
 	defer provider.Close()
-	runner := func(ctx context.Context, text string, emit func(voiceEvent)) string {
+	runner := func(ctx context.Context, text string, emit func(voiceEvent)) (string, bool) {
 		select {
 		case called <- text:
 		case <-ctx.Done():
-			return ""
+			return "", false
 		}
 		<-ctx.Done()
 		select {
 		case <-release:
 		case <-time.After(2 * time.Second):
 		}
-		return ""
+		return "", false
 	}
 	// Cancellation before the first Agent event and while a previous ASR
 	// request is outstanding. No next turn can start while the old one drains.
@@ -161,7 +161,7 @@ func TestVoiceLateASRAndRunMustDrain(t *testing.T) {
 		if err != nil {
 			return
 		}
-		runVoice(ctx, cancel, ws, speech, runner)
+		runVoice(ctx, cancel, ws, speech, runner, func(voiceFinal) error { t.Error("unexpected pre-dispatch cancellation"); return nil })
 	}))
 	defer dial.Close()
 	ws, _, err := websocket.DefaultDialer.Dial("ws"+dial.URL[4:], nil)

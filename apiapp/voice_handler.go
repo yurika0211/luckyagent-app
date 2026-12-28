@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/yurika0211/lucky-agent/agent"
+	"github.com/yurika0211/luckyagent-runtime/provider"
 	"github.com/yurika0211/luckyagent-runtime/session"
 )
 
@@ -60,28 +62,81 @@ func (s *Server) handleVoice(w http.ResponseWriter, r *http.Request) {
 		reject("session_missing")
 		return
 	}
-	if _, busy := s.voiceSessions.LoadOrStore(sess.ID, true); busy {
+	binding := &voiceBinding{sess, cancel}
+	if _, busy := s.voiceSessions.LoadOrStore(sess.ID, binding); busy {
 		reject("session_busy")
 		return
 	}
-	defer s.voiceSessions.Delete(sess.ID)
-	runVoice(ctx, cancel, ws, speech, s.voiceRunner(sess))
+	defer s.voiceSessions.CompareAndDelete(sess.ID, binding)
+	// Register before rechecking: concurrent DELETE either sees this exact
+	// binding or has already invalidated the handle. Never bind a reused ID.
+	if current, ok := s.agent.Sessions().Get(sess.ID); !ok || current != sess {
+		reject("session_missing")
+		return
+	}
+	runVoice(ctx, cancel, ws, speech, s.voiceRunner(sess), func(f voiceFinal) error {
+		return saveVoiceCancellation(sess, f)
+	})
 }
 
-type voiceTurn func(context.Context, string, func(voiceEvent)) string
+type voiceBinding struct {
+	session *session.Session
+	cancel  context.CancelFunc
+}
+
+// Called only after successful deletion. Cancelling just the Agent run would
+// leave a listening or recognizing socket able to send more provider requests.
+func (s *Server) cancelDeletedVoice(sess *session.Session) {
+	if value, ok := s.voiceSessions.Load(sess.ID); ok {
+		b := value.(*voiceBinding)
+		if b.session == sess {
+			b.cancel()
+			s.voiceSessions.CompareAndDelete(sess.ID, b)
+		}
+	}
+}
+
+// Save the same user text the Agent would see, immediately followed by a
+// terminal note. A later turn must never interpret an interrupted command as
+// outstanding work. This path performs no model, plugin or tool invocation.
+func saveVoiceCancellation(sess *session.Session, f voiceFinal) error {
+	note := "已取消：通话已结束，等待中的请求未执行。"
+	switch f.reason {
+	case "superseded_before_dispatch":
+		note = "已取消：下一句语音打断了等待中的请求，本轮未执行。"
+	case "interrupted_before_dispatch":
+		note = "已取消：你停止了等待中的请求，本轮未执行。"
+	case "cancelled_before_dispatch":
+		note = "已取消：请求在提交前已停止，本轮未执行。"
+	case "cancel_timeout":
+		note = "已取消：上一轮未能及时结束，本轮未执行。"
+	}
+	id := "voice-" + rand.Text()
+	for _, msg := range []provider.Message{
+		{Role: "user", Content: f.text, RunID: id, Status: "cancelled"},
+		{Role: "assistant", Content: note, RunID: id, Status: "cancelled"},
+	} {
+		if err := sess.AddProviderMessageWithError(msg); err != nil {
+			return err
+		}
+	}
+	return sess.Save()
+}
+
+type voiceTurn func(context.Context, string, func(voiceEvent)) (answer string, cancelledBeforeStart bool)
 
 // Use the same durable session stream as HTTP chat. Consume it through close
 // even after cancellation: finish() runs before close(events). Do not send a
 // session-wide /stop, including in the pre-first-token race.
 func (s *Server) voiceRunner(sess *session.Session) voiceTurn {
-	return func(parent context.Context, text string, emit func(voiceEvent)) string {
-		if parent.Err() != nil {
-			return ""
-		}
+	return func(parent context.Context, text string, emit func(voiceEvent)) (string, bool) {
 		ctx, cancel, ok := s.tryVoiceRun(parent, sess.ID)
 		if !ok {
+			if parent.Err() != nil {
+				return "", true
+			}
 			emit(voiceEvent{Type: "error", Code: "session_busy"})
-			return ""
+			return "", false
 		}
 		defer cancel()
 		cfg := agent.DefaultLoopConfig()
@@ -92,8 +147,11 @@ func (s *Server) voiceRunner(sess *session.Session) voiceTurn {
 		s.metrics.RecordChatRequest()
 		events, err := s.agent.ChatWithSessionStreamForSession(ctx, sess, agent.MultimodalUserTurnInput(text, nil), cfg)
 		if err != nil {
+			if parent.Err() != nil {
+				return "", true
+			}
 			emit(voiceEvent{Type: "error", Code: "agent_failed"})
-			return ""
+			return "", false
 		}
 		var answer string
 		var done, failed bool
@@ -121,13 +179,13 @@ func (s *Server) voiceRunner(sess *session.Session) voiceTurn {
 		}
 		if ctx.Err() != nil {
 			emit(voiceEvent{Type: "error", Code: "cancelled"})
-			return ""
+			return "", false
 		}
 		if !done || failed {
 			emit(voiceEvent{Type: "error", Code: "agent_failed"})
-			return ""
+			return "", false
 		}
-		return strings.TrimSpace(answer)
+		return strings.TrimSpace(answer), false
 	}
 }
 

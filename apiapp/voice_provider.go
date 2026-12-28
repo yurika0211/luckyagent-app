@@ -14,11 +14,17 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/yurika0211/luckyagent-runtime/config"
 )
 
 // Compatible with local Whisper servers and HTTP speech providers. No implicit
 // fallback to chat credentials, outbound redirects, SDK logging or disk spool.
-type speechEndpoint struct{ base, key, model string }
+type speechEndpoint struct {
+	base, key, model string
+	explicitBase     bool
+}
+
 type speechService struct {
 	asr, tts speechEndpoint
 	voice    string
@@ -29,7 +35,13 @@ func (s *Server) callSpeech() (speechService, bool) {
 	if os.Getenv("LUCKYAGENT_VOICE") != "1" || s.agent == nil || s.agent.Config() == nil {
 		return speechService{}, false
 	}
-	cfg := s.agent.Config().Get()
+	return voiceSpeechConfig(s.agent.Config().Get())
+}
+
+func voiceSpeechConfig(cfg *config.Config) (speechService, bool) {
+	if cfg == nil {
+		return speechService{}, false
+	}
 	a, t := cfg.Multimodal, cfg.TTS
 	option := func(key, fallback string) string {
 		if v := strings.TrimSpace(os.Getenv("LUCKYAGENT_VOICE_" + key)); v != "" {
@@ -38,26 +50,41 @@ func (s *Server) callSpeech() (speechService, bool) {
 		return strings.TrimSpace(fallback)
 	}
 	endpoint := func(prefix, base, key, model string) speechEndpoint {
-		// Never forward an existing secret when overriding the destination.
-		if option(prefix+"_BASE", "") != "" {
-			key = ""
+		override := option(prefix+"_BASE", "")
+		if override != "" {
+			// A voice-specific destination must supply its own credentials.
+			base, key = override, ""
 		}
-		return speechEndpoint{strings.TrimRight(option(prefix+"_BASE", base), "/"), option(prefix+"_KEY", key), option(prefix+"_MODEL", model)}
+		return speechEndpoint{
+			base:         strings.TrimRight(strings.TrimSpace(base), "/"),
+			key:          option(prefix+"_KEY", key),
+			model:        option(prefix+"_MODEL", model),
+			explicitBase: override != "",
+		}
 	}
 	p := speechService{
-		asr:   endpoint("ASR", a.APIBase, a.APIKey, a.TranscriptionModel),
-		tts:   endpoint("TTS", t.APIBase, t.APIKey, t.Model),
-		voice: option("TTS_VOICE", t.Voice), preview: option("PREVIEW", "") == "1",
+		asr:     endpoint("ASR", a.APIBase, a.APIKey, a.TranscriptionModel),
+		tts:     endpoint("TTS", t.APIBase, t.APIKey, t.Model),
+		voice:   option("TTS_VOICE", t.Voice),
+		preview: option("PREVIEW", "") == "1",
 	}
-	return p, p.asr.valid() && p.tts.valid() && p.voice != ""
+	if !p.asr.valid() || !p.tts.valid() || p.voice == "" {
+		return speechService{}, false
+	}
+	return p, true
 }
 
 func (e speechEndpoint) valid() bool {
 	u, err := url.Parse(e.base)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || e.model == "" {
+	if err != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(e.base, "?#") || e.model == "" {
 		return false
 	}
-	return u.Scheme == "https" || u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback())
+	// Runtime defaults can include public providers. Only inherit loopback URLs,
+	// without DNS lookups. Both external destinations require independent opt-in.
+	if u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback() {
+		return u.Scheme == "https" || u.Scheme == "http"
+	}
+	return e.explicitBase && u.Scheme == "https"
 }
 
 var voiceHTTP = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
