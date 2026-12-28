@@ -175,7 +175,9 @@ func (ds *benchDataset) QueriesForScenario(scenario, override string) []benchQue
 
 func syntheticNotes(cfg benchConfig) []diskMemoryNote {
 	now := time.Now().UTC().Truncate(time.Second)
-	past := now.Add(-24 * time.Hour)
+	// Pretrained feedback uses the (6h, 24h] bin. Leave setup and replay
+	// headroom so a slow disk or a delayed round cannot age it out in seconds.
+	past := now.Add(-23 * time.Hour)
 	future := now.Add(24 * time.Hour)
 	expired := now.Add(-2 * time.Hour)
 	notes := []diskMemoryNote{
@@ -374,6 +376,8 @@ func syntheticNotes(cfg benchConfig) []diskMemoryNote {
 			Content:     fmt.Sprintf(tpl.content, i),
 		})
 	}
+	// Keep even large vaults within the training bin, in creation order.
+	step := min(time.Second, 12*time.Hour/time.Duration(len(notes)))
 	for i := range notes {
 		if notes[i].Type == "" {
 			notes[i].Type = "memory"
@@ -382,7 +386,7 @@ func syntheticNotes(cfg benchConfig) []diskMemoryNote {
 			notes[i].Status = "active"
 		}
 		if notes[i].CreatedAt.IsZero() {
-			notes[i].CreatedAt = past.Add(time.Duration(i) * time.Second)
+			notes[i].CreatedAt = past.Add(time.Duration(i) * step)
 		}
 		if notes[i].AccessedAt.IsZero() {
 			notes[i].AccessedAt = notes[i].CreatedAt
