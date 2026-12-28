@@ -47,6 +47,11 @@ func TestDependencyPlanWaitsAndCancelDoesNotSucceedDependent(t *testing.T) {
 	h.runners["sess"].active = nil
 	h.runners["sess"].queue = []*queuedRun{{id: "queued-a", data: ChatData{Message: "task A"}}}
 	h.mu.Unlock()
+	runtime.plan = agent.TaskRelationPlan{DependsOn: []string{"task A"}}
+	if h.taskCanRunParallel("sess", "use queued result") {
+		t.Fatal("queued producer missing from dependency decision")
+	}
+	runtime.plan = agent.TaskRelationPlan{Parallel: true}
 	if !h.taskCanRunParallel("sess", "unrelated formatting") {
 		t.Fatal("independent queued task was forced to wait")
 	}

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -261,7 +262,9 @@ func (h *AgentHandler) planTaskRelation(ctx context.Context, sessionID string, c
 	}
 	h.mu.Lock()
 	runner := h.runners[sessionID]
-	if runner == nil || runner.cancelled {
+	// A queued planning batch can outlive a single-request cancellation.
+	// Do not send the removed turn or later entries to the planner.
+	if runner == nil || runner.cancelled || (current.id != "" && !slices.Contains(runner.queue, current)) {
 		h.mu.Unlock()
 		return false, nil, ""
 	}
@@ -275,7 +278,7 @@ func (h *AgentHandler) planTaskRelation(ctx context.Context, sessionID string, c
 		}
 		ids[run.id] = true
 		live = append(live, run.id)
-		text := strings.TrimSpace(run.data.Message)
+		text := run.dependencyText()
 		if text == "" {
 			text = run.id
 		}
@@ -292,11 +295,10 @@ func (h *AgentHandler) planTaskRelation(ctx context.Context, sessionID string, c
 		if q == current {
 			break
 		}
-		if q != nil {
-			ids[q.id] = true
-			if text := strings.TrimSpace(q.data.Message); text != "" && len(byText[text]) == 0 {
-				byText[text] = []string{q.id}
-			}
+		// Include the same live producers in both the planner input
+		// and the binding of its reply.
+		if q != nil && !q.held && !q.awaitResume && !q.child {
+			addLive(q)
 		}
 	}
 	// A fresh attempt at exactly the same instruction is not a dependency
@@ -546,7 +548,7 @@ func (h *AgentHandler) EnqueueBackgroundTaskResult(sessionID, taskID, descriptio
 	if failed {
 		message = fmt.Sprintf("A background delegated task failed. Report the failure. Do not describe this task as done or successful.\nTask: %s\nError:\n%s", strings.TrimSpace(description), trimRunMessage(result, 12000))
 	}
-	run := &queuedRun{id: runID, parentID: taskID, data: ChatData{Message: message, Stream: true}, resume: false, parallel: false, child: true}
+	run := &queuedRun{id: runID, parentID: taskID, data: ChatData{Message: message, Stream: true}, planned: true, child: true}
 	if sessions := h.agent.Sessions(); sessions != nil {
 		run.session, _ = sessions.Get(sessionID)
 		if run.session == nil {
@@ -1081,19 +1083,28 @@ func (h *AgentHandler) startNext(sessionID string) {
 		}
 		busy := activeCount > 0
 		index := -1
+		earlier := false
 		for i, candidate := range runner.queue {
-			if candidate == nil || candidate.awaitResume || candidate.held || candidate.planning || candidate.ackPending {
+			if candidate == nil || candidate.awaitResume || candidate.held {
+				continue
+			}
+			// An earlier submission can still be awaiting its acknowledgement
+			// or its plan when the last running task finishes. Only the front
+			// of the live queue may use the idle shortcut or serial fallback.
+			firstIdle := !busy && !earlier
+			earlier = true
+			if candidate.planning || candidate.ackPending {
 				continue
 			}
 			if !candidate.planned {
-				if !busy && len(runner.failures) == 0 {
+				if firstIdle && len(runner.failures) == 0 {
 					candidate.planned = true
 					candidate.parallel = true
 				} else {
 					continue
 				}
 			}
-			if !candidate.waiting && (!busy || candidate.parallel) {
+			if !candidate.waiting && (firstIdle || candidate.parallel) {
 				index = i
 				break
 			}
@@ -2375,6 +2386,9 @@ func (h *AgentHandler) cancelSession(sessionID string) []*queuedRun {
 			delete(h.runners, sessionID)
 		}
 	}
+	// Only retained child handoffs can remain after a session stop. If
+	// cancellation removed the pending planner, nobody else may wake them.
+	wakeChild := runner != nil && len(runner.queue) > 0 && !runnerHasActive(runner)
 	if !runnerHasActive(runner) && (runner == nil || len(runner.queue) == 0 && len(runner.retiring) == 0) {
 		if done := h.done[sessionID]; done != nil {
 			close(done)
@@ -2392,6 +2406,9 @@ func (h *AgentHandler) cancelSession(sessionID string) []*queuedRun {
 		}); err != nil {
 			h.failPersistence(run.client, sessionID, run.id, run.parentID, err)
 		}
+	}
+	if wakeChild {
+		h.startNext(sessionID)
 	}
 	cancelled = append(cancelled, queued...)
 	return cancelled

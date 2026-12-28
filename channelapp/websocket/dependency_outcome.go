@@ -9,6 +9,15 @@ type failedPrerequisite struct {
 	cancelled bool
 }
 
+// Recovery payloads require explicit resume. Background handoff bodies are
+// results, not user instructions. Keep cancellation by ID for both.
+func (run *queuedRun) dependencyText() string {
+	if run.held || run.awaitResume || run.child {
+		return ""
+	}
+	return strings.TrimSpace(run.data.Message)
+}
+
 func (r *sessionRunner) rememberFailure(run *queuedRun, cancelled bool) {
 	if r.failures == nil {
 		r.failures = make(map[string]failedPrerequisite)
@@ -16,13 +25,13 @@ func (r *sessionRunner) rememberFailure(run *queuedRun, cancelled bool) {
 	if _, exists := r.failures[run.id]; !exists {
 		r.failureOrder = append(r.failureOrder, run.id)
 	}
-	r.failures[run.id] = failedPrerequisite{text: strings.TrimSpace(run.data.Message), cancelled: cancelled}
+	r.failures[run.id] = failedPrerequisite{text: run.dependencyText(), cancelled: cancelled}
 }
 
 func (r *sessionRunner) completed(run *queuedRun) {
 	// A successful resubmission supersedes a textual reference only. An
 	// explicit reference to the old cancelled ID must still be rejected.
-	text := strings.TrimSpace(run.data.Message)
+	text := run.dependencyText()
 	for id, failure := range r.failures {
 		if text != "" && failure.text == text {
 			failure.text = ""

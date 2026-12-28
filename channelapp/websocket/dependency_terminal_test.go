@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -125,13 +126,115 @@ func TestDependencyTerminal(t *testing.T) {
 	}
 }
 
+// Reproduce a real planning decision: C can depend on B only if its
+// description is present in the same-session snapshot sent to the planner.
+func TestDependencyQueuedProducer(t *testing.T) {
+	mgr, err := session.NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &planningRuntime{stubAgentRuntime: stubAgentRuntime{sessions: mgr, tools: tool.NewRegistry()}}
+	p.planFn = func(_ context.Context, active []string, next string) (agent.TaskRelationPlan, error) {
+		want := map[string]string{"transform file": "create file", "read result": "transform file"}[next]
+		if slices.Contains(active, want) {
+			return agent.TaskRelationPlan{DependsOn: []string{want}}, nil
+		}
+		return agent.TaskRelationPlan{Parallel: true}, nil
+	}
+	releaseA, releaseB := make(chan struct{}), make(chan struct{})
+	started := make(chan string, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	p.chatStreamInputFn = func(runCtx context.Context, _ string, in agent.UserTurnInput) (<-chan agent.ChatEvent, error) {
+		started <- in.RoutingText
+		if gate := map[string]chan struct{}{"create file": releaseA, "transform file": releaseB}[in.RoutingText]; gate != nil {
+			select {
+			case <-gate:
+			case <-runCtx.Done():
+				return nil, runCtx.Err()
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		ch := make(chan agent.ChatEvent, 1)
+		ch <- agent.ChatEvent{Type: agent.ChatEventDone, Content: "ok"}
+		close(ch)
+		return ch, nil
+	}
+	h := NewAgentHandler(p)
+	h.store = newRunStore(t.TempDir())
+	c := dependencyClient("owner")
+	defer func() {
+		cancel()
+		if !h.WaitSession("owner", 3*time.Second) {
+			t.Error("queue did not drain")
+		}
+	}()
+	expectStart := func(want string) {
+		t.Helper()
+		select {
+		case got := <-started:
+			if got != want {
+				t.Fatalf("started %q before %q", got, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%q never started", want)
+		}
+	}
+	waitFor := func(id, producer string) {
+		t.Helper()
+		frame := waitDependencyFrame(t, c, id, func(m *Message) bool {
+			return statusState(m) == "running" || strings.Contains(string(m.Data), "waiting for ")
+		})
+		if !strings.Contains(string(frame.Data), "waiting for "+producer) {
+			t.Fatalf("%s did not wait for %s: %s", id, producer, frame.Data)
+		}
+	}
+	submitDependencyChat(h, c, "A", "create file")
+	expectStart("create file")
+	submitDependencyChat(h, c, "B", "transform file")
+	waitFor("B", "create file")
+	submitDependencyChat(h, c, "C", "read result")
+	waitFor("C", "transform file")
+	close(releaseA)
+	expectStart("transform file")
+	if rec, ok, err := h.store.GetRun("owner", "C"); err != nil || !ok || rec.State != "queued" {
+		t.Fatalf("C state before B finished: %s, err=%v", rec.State, err)
+	}
+	close(releaseB)
+	expectStart("read result")
+	if !h.WaitSession("owner", 3*time.Second) || len(started) != 0 || len(h.store.ActiveRuns("owner")) != 0 {
+		t.Fatal("duplicate execution or unfinished work")
+	}
+	for _, id := range []string{"A", "B", "C"} {
+		if rec, ok, err := h.store.GetRun("owner", id); err != nil || !ok || rec.State != "completed" {
+			t.Fatalf("%s state=%s err=%v", id, rec.State, err)
+		}
+	}
+}
+
 func TestDependencyWebSocketReplayAndIsolation(t *testing.T) {
+	t.Run("already-cancelled", func(t *testing.T) { testDependencyReplay(t, false) })
+	t.Run("cancel-queued-producer", func(t *testing.T) { testDependencyReplay(t, true) })
+}
+
+func testDependencyReplay(t *testing.T, queued bool) {
 	mgr, err := session.NewManager(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	var calls atomic.Int32
 	p := &planningRuntime{stubAgentRuntime: stubAgentRuntime{sessions: mgr, tools: tool.NewRegistry()}, plan: agent.TaskRelationPlan{DependsOn: []string{"A"}}}
+	if queued {
+		p.planFn = func(_ context.Context, active []string, next string) (agent.TaskRelationPlan, error) {
+			if next == "transform" {
+				return agent.TaskRelationPlan{DependsOn: []string{"make"}}, nil
+			}
+			if next == "read" && slices.Contains(active, "transform") {
+				return agent.TaskRelationPlan{DependsOn: []string{"transform"}}, nil
+			}
+			return agent.TaskRelationPlan{Parallel: true}, nil
+		}
+	}
 	p.chatInputFn = func(ctx context.Context, sid string, in agent.UserTurnInput) (string, error) {
 		calls.Add(1)
 		if sid == "owner" && in.RoutingText == "make" {
@@ -185,18 +288,40 @@ func TestDependencyWebSocketReplayAndIsolation(t *testing.T) {
 	first, other := dial("owner"), dial("other")
 	send(first, &Message{Type: TypeChat, ID: "A", Data: mustChatData(ChatData{Message: "make"})})
 	read(first, "owner", "A", TypeStatus, "running")
-	send(first, &Message{Type: TypeCancel, RunID: "A", ID: "stop"})
-	read(first, "owner", "A", TypeStatus, "cancelled")
-	if !h.WaitSession("owner", 2*time.Second) {
-		t.Fatal("A did not settle")
+	stopA := func() {
+		send(first, &Message{Type: TypeCancel, RunID: "A", ID: "stop"})
+		read(first, "owner", "A", TypeStatus, "cancelled")
+		if !h.WaitSession("owner", 2*time.Second) {
+			t.Fatal("A did not settle")
+		}
+	}
+	if queued {
+		send(first, &Message{Type: TypeChat, ID: "intermediate", Data: mustChatData(ChatData{Message: "transform"})})
+		read(first, "owner", "intermediate", TypeStatus, "queued")
+		wait := read(first, "owner", "intermediate", TypeStatus, "queued")
+		if !strings.Contains(string(wait.Data), "waiting for make") {
+			t.Fatal("intermediate did not wait for A")
+		}
+	} else {
+		stopA()
 	}
 	b := &Message{Type: TypeChat, ID: "B", Data: mustChatData(ChatData{Message: "read"})}
 	send(first, b)
 	cursor := read(first, "owner", "B", TypeStatus, "queued")
+	if queued {
+		wait := read(first, "owner", "B", TypeStatus, "queued")
+		if !strings.Contains(string(wait.Data), "waiting for transform") {
+			t.Fatal("missing queued producer")
+		}
+		send(first, &Message{Type: TypeCancel, RunID: "intermediate", ID: "stop-intermediate"})
+	}
 	terminal := read(first, "owner", "B", TypeError, "")
 	read(first, "owner", "B", TypeStatus, "error")
 	if terminal.EventID == "" || !strings.Contains(string(terminal.Data), "DEPENDENCY_CANCELLED") {
 		t.Fatal("missing dependency explanation")
+	}
+	if queued {
+		stopA()
 	}
 	send(other, b)
 	read(other, "other", "B", TypeStatus, "completed")
@@ -374,5 +499,116 @@ func TestDependencyRetryAndPlannerTimeout(t *testing.T) {
 	send("new", "other")
 	if !h.WaitSession("s", 4*time.Second) || !waitRunState(h, "s", "new", "completed", time.Second) {
 		t.Fatal("planner timeout left an idle queue")
+	}
+}
+
+// A may finish before the planner has responded about B. The absence of an
+// executing run does not make C independent of a still-pending decision.
+func TestDependencyIdleWhilePlanning(t *testing.T) {
+	mgr, err := session.NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.Ensure("owner")
+	p := &planningRuntime{stubAgentRuntime: stubAgentRuntime{sessions: mgr, tools: tool.NewRegistry()}}
+	observed := make(chan []string, 1)
+	p.planFn = func(_ context.Context, active []string, next string) (agent.TaskRelationPlan, error) {
+		observed <- active
+		return agent.TaskRelationPlan{DependsOn: []string{"transform file"}}, nil
+	}
+	p.chatStreamInputFn = func(_ context.Context, _ string, _ agent.UserTurnInput) (<-chan agent.ChatEvent, error) {
+		return nil, errors.New("unexpected execution")
+	}
+	h := NewAgentHandler(p)
+	h.store = newRunStore(t.TempDir())
+	// Freeze the interval between the previous completion and the next
+	// planner response. Unresumed recovery records must stay private.
+	h.runners["owner"] = &sessionRunner{queue: []*queuedRun{
+		{id: "held", data: ChatData{Message: "do not send"}, held: true},
+		{id: "recovered", data: ChatData{Message: "not resumed"}, awaitResume: true},
+		{id: "B", data: ChatData{Message: "transform file"}, planning: true},
+	}}
+	c := dependencyClient("owner")
+	submitDependencyChat(h, c, "C", "read result")
+	frame := waitDependencyFrame(t, c, "C", func(m *Message) bool {
+		return statusState(m) == "running" || strings.Contains(string(m.Data), "waiting for ")
+	})
+	if statusState(frame) != "queued" {
+		t.Fatal("idle fast path started C during B planning")
+	}
+	if got := <-observed; !slices.Equal(got, []string{"transform file"}) {
+		t.Fatalf("unexpected planner input: %v", got)
+	}
+	h.HandleMessage(c, &Message{Type: TypeCancel, RunID: "C"})
+	if !waitRunState(h, "owner", "C", "cancelled", time.Second) {
+		t.Fatal("queued cancellation lost")
+	}
+}
+
+func TestDependencyCancelledPlanDoesNotExposeLaterWork(t *testing.T) {
+	mgr, err := session.NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.Ensure("owner")
+	p := &planningRuntime{stubAgentRuntime: stubAgentRuntime{sessions: mgr, tools: tool.NewRegistry()}}
+	var plans int
+	p.planFn = func(_ context.Context, active []string, next string) (agent.TaskRelationPlan, error) {
+		plans++
+		if !slices.Equal(active, []string{"later"}) || next != "new" {
+			t.Errorf("unexpected planner input %q -> %q", active, next)
+		}
+		return agent.TaskRelationPlan{Parallel: true}, nil
+	}
+	h := NewAgentHandler(p)
+	removed := &queuedRun{id: "removed", data: ChatData{Message: "cancelled before planning"}}
+	r := &sessionRunner{queue: []*queuedRun{{id: "later-id", data: ChatData{Message: "later"}}}}
+	h.runners["owner"] = r
+	// This batch member was removed before its turn in planQueuedRuns.
+	h.planTaskRelation(context.Background(), "owner", removed)
+	if plans != 0 {
+		t.Error("called planner for removed request")
+	}
+	r.rememberFailure(&queuedRun{id: "restored", awaitResume: true, data: ChatData{Message: "not resumed"}}, true)
+	h.taskCanRunParallel("owner", "new")
+	if !r.failures["restored"].cancelled || r.failures["restored"].text != "" {
+		t.Error("lost cancellation or retained unresumed body")
+	}
+}
+
+func TestDependencyCancelReleasesPendingHandoff(t *testing.T) {
+	mgr, err := session.NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.Ensure("owner")
+	var calls atomic.Int32
+	p := &stubAgentRuntime{sessions: mgr, tools: tool.NewRegistry()}
+	p.chatStreamInputFn = func(_ context.Context, _ string, in agent.UserTurnInput) (<-chan agent.ChatEvent, error) {
+		calls.Add(1)
+		ch := make(chan agent.ChatEvent, 1)
+		ch <- agent.ChatEvent{Type: agent.ChatEventDone, Content: "ok"}
+		close(ch)
+		return ch, nil
+	}
+	h := NewAgentHandler(p)
+	h.store = newRunStore(t.TempDir())
+	// The last active turn finished while the foreground plan was pending.
+	q := []*queuedRun{{id: "foreground", planning: true}, {id: "handoff-result", child: true, planned: true, data: ChatData{Message: "report result", Stream: true}}}
+	for _, r := range q {
+		if _, _, err := h.store.CreateRun(persistedRun{ID: r.id, SessionID: "owner", Message: r.data.Message, State: "queued"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.runners["owner"] = &sessionRunner{queue: q}
+	h.done["owner"] = make(chan struct{})
+	h.CancelSession("owner")
+	if !h.WaitSession("owner", 2*time.Second) || calls.Load() != 1 {
+		t.Fatalf("handoff calls=%d", calls.Load())
+	}
+	for id, want := range map[string]string{"foreground": "cancelled", "handoff-result": "completed"} {
+		if r, ok, err := h.store.GetRun("owner", id); err != nil || !ok || r.State != want {
+			t.Fatalf("%s: got %s, want %s, err=%v", id, r.State, want, err)
+		}
 	}
 }
