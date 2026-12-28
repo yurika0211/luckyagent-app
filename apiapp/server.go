@@ -73,6 +73,7 @@ type Server struct {
 	statsMu         sync.RWMutex
 	chatCancelMu    sync.Mutex
 	chatCancels     map[string]*chatCancellation
+	voiceSessions   sync.Map
 
 	// 限流
 	rateLimiter *rateLimiter
@@ -484,6 +485,7 @@ func (s *Server) Start() error {
 		GatewayByName:        s.handleGatewayByName,
 		Root:                 s.handleRoot,
 	})
+	mux.HandleFunc("/api/v1/voice", s.handleVoice)
 	mux.HandleFunc("/api/v1/mcp/servers", s.handleMCPServers)
 	mux.HandleFunc("/api/v1/diagnostics/perf", s.handlePerfDiagnostics)
 	s.registerProactiveBehaviorRoutes(mux)
@@ -1338,6 +1340,7 @@ func (s *Server) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 			s.sendError(w, "delete session failed", sessionStorageStatus(err), err.Error())
 			return
 		}
+		s.cancelDeletedVoice(sess)
 		// Delete first so failed storage operations leave live tasks alone. The
 		// tombstone stops old handles writing while cancellation reaches workers.
 		// Clear queued socket turns before cancelling the Agent; otherwise a
