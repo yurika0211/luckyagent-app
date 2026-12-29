@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/yurika0211/luckyagent-orchestrator/autonomy"
 	"github.com/yurika0211/luckyagent-runtime/logger"
 	"github.com/yurika0211/luckyagent-runtime/proactive/behavior"
+	"github.com/yurika0211/luckyagent-runtime/sandbox"
 	"github.com/yurika0211/luckyagent-runtime/session"
 )
 
@@ -127,13 +129,36 @@ func (s *Server) mainConversation(ctx context.Context, owner string) (string, er
 	if err != nil || id == "" {
 		return id, err
 	}
-	if existing, ok := s.agent.Sessions().Get(id); ok && existing.Title != "" {
-		return id, nil
+	sess, exists := s.agent.Sessions().Get(id)
+	if !exists {
+		sess = s.agent.Sessions().Ensure(id)
+		sess.SetTitle("主会话")
 	}
-	created := s.agent.Sessions().Ensure(id)
-	created.SetTitle("主会话")
-	if err := created.SaveMetadata(); err != nil {
-		return "", err
+	// The API owns this session. Do not inherit the service checkout or a
+	// shared artifact root. Existing workspaces and sandbox grants stay intact.
+	var workspace string
+	if sess.GetCwd() == "" {
+		switch s.agent.SandboxMode() {
+		case sandbox.ModeWorkspaceWrite, sandbox.ModeIso:
+			home := s.agent.Config().HomeDir()
+			if !filepath.IsAbs(home) {
+				return "", fmt.Errorf("main conversation requires an absolute home")
+			}
+			workspace, err = os.MkdirTemp(home, "main-workspace-")
+			if err != nil {
+				return "", err
+			}
+			sess.SetCwd(workspace)
+		}
+	}
+	if !exists || workspace != "" {
+		if err := sess.SaveMetadata(); err != nil {
+			if workspace != "" && sess.GetCwd() == workspace {
+				sess.SetCwd("")
+				_ = os.Remove(workspace) // only our newly created, empty directory
+			}
+			return "", err
+		}
 	}
 	return id, nil
 }
