@@ -14,7 +14,9 @@ import (
 )
 
 func runCredentialAdd(cmdArgs credentialCommandArgs) error {
-	if cmdArgs.kind == "managed_http" {
+	if cmdArgs.kind == credentials.NetEaseMailKind {
+		fmt.Fprintln(os.Stderr, "Managed mail: enter account and client_code only as hidden JSON. Use a NetEase client authorization code, not your website password.")
+	} else if cmdArgs.kind == "managed_http" {
 		fmt.Fprintln(os.Stderr, "仅输入可信的 managed_http JSON。提交即确认 recipe 字段可跨会话按审批检索，请勿包含敏感路径或查询参数。")
 	}
 	value, err := readCredentialValue()

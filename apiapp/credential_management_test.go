@@ -118,3 +118,63 @@ func TestCredentialManagement(t *testing.T) {
 		t.Fatal("rule not revoked")
 	}
 }
+
+func TestNetEaseMailBindingMetadata(t *testing.T) {
+	s, _ := pluginCommandTestServer(t)
+	ctx := context.Background()
+	home := s.agent.Config().HomeDir()
+	store, err := credentials.NewStore(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.PutConfirmed(ctx, "mail-fixture", credentials.NetEaseMailKind, credentials.NetEaseMailScope, []byte(`{"account":"sample@163.com","client_code":"TEST123456789012"}`)); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := plugins.NewManager(filepath.Join(home, "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	doc := `{"name":"netease-mail","version":"0.2.0","credential_requirement":{"kind":"managed_mail","service":"netease-mail","purpose":"inbox-read","scope":"netease-mail","field":"client_code","permission":"netease_mail.read"}}`
+	if err := os.WriteFile(filepath.Join(root, "plugin.json"), []byte(doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	item, err := mgr.Install(ctx, root, plugins.InstallOptions{Trust: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	s.registerPluginManagementRoutes(mux)
+	s.config.APIKeys = []string{"fixture-owner", "fixture-other"}
+	h := s.protectedHTTPHandler(mux)
+	req := func(method, key, payload string, want int) string {
+		t.Helper()
+		r := httptest.NewRequest(method, "http://localhost"+bindingPrefix+"netease-mail", strings.NewReader(payload))
+		r.RemoteAddr = "127.0.0.1:30000"
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-API-Key", key)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		body := w.Body.String()
+		if w.Code != want || strings.Contains(body, "sample@163.com") || strings.Contains(body, "TEST123456789012") {
+			t.Fatal("unexpected result", w.Code)
+		}
+		return body
+	}
+	if out := req("GET", "fixture-owner", "", 200); !strings.Contains(out, `"kind":"managed_mail"`) || !strings.Contains(out, `"state":"unbound"`) {
+		t.Fatal("incorrect public kind or binding state")
+	}
+	b, _ := json.Marshal(map[string]any{"confirm": true, "credential_id": "mail-fixture", "digest": item.Entry.Digest, "scope": "netease-mail"})
+	req("POST", "fixture-owner", string(b), 200)
+	if !strings.Contains(req("GET", "fixture-owner", "", 200), `"bound":true`) {
+		t.Fatal("owner binding missing")
+	}
+	if !strings.Contains(req("GET", "fixture-other", "", 200), `"bound":false`) {
+		t.Fatal("foreign binding visible")
+	}
+	req("DELETE", "fixture-owner", "", 200)
+	if !strings.Contains(req("GET", "fixture-owner", "", 200), `"state":"revoked"`) {
+		t.Fatal("revocation missing")
+	}
+}
