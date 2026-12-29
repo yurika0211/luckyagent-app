@@ -48,6 +48,7 @@ type retrievalConnectionRuntime interface {
 }
 
 func (h *AgentHandler) bindRetrievalConnection(ctx context.Context, client *Client, owner, execution *session.Session) context.Context {
+	ctx = h.approvalContext(ctx, client)
 	if runtime, ok := h.agent.(retrievalConnectionRuntime); ok {
 		return runtime.WithRetrievalConnection(ctx, client.ID, owner, execution)
 	}

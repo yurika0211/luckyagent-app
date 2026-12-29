@@ -29,7 +29,10 @@ func (s *Server) countHTTPPanic() {
 }
 
 func (s *Server) protectedHTTPHandler(mux http.Handler) http.Handler {
-	standard := s.transportPolicy().Protect(mux)
+	standard := s.transportPolicy().Protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := s.credentialContext(r.Context(), transport.AuthenticatedPrincipal(r.Context()))
+		mux.ServeHTTP(w, r.WithContext(ctx))
+	}))
 	// This independent policy can only dispatch to the link handler. A link
 	// credential must never authenticate requests to the application mux.
 	cfg := s.config
