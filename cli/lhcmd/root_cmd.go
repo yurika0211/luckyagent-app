@@ -203,6 +203,7 @@ func newRootCmd() *cobra.Command {
 	}}
 	revokeCmd.Flags().BoolVar(&remote, "remote", false, "本机停用后，向用户配置的同源撤销端点提交请求")
 	credentialCmd.AddCommand(credentialBindingCommands()...)
+	credentialCmd.AddCommand(newGoogleImportCmd())
 	credentialCmd.AddCommand(loginCmd, revokeCmd, credentialAddCmd, credentialListCmd, credentialRemoveCmd)
 
 	diagCmd := &cobra.Command{Use: "diag", Aliases: []string{"d"}, Short: "查看运行诊断信息"}
