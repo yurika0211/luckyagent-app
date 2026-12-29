@@ -81,6 +81,7 @@ func readHiddenHITL(label string) ([]byte, error) {
 }
 
 func promptHITL(event agent.ChatEvent) error {
+	scoped := event.Approval != nil && event.Approval.Action == "credential_action"
 	kind := "approval"
 	requestID := ""
 	prompt := strings.TrimSpace(event.Content)
@@ -138,7 +139,11 @@ func promptHITL(event agent.ChatEvent) error {
 		if prompt != "" {
 			fmt.Println(prompt)
 		}
-		fmt.Print("输入 y 允许 / n 拒绝 > ")
+		if scoped {
+			fmt.Print("y 只允许本次 / s 允许当前会话 / a 始终允许此类操作 / n 拒绝 > ")
+		} else {
+			fmt.Print("输入 y 允许 / n 拒绝 > ")
+		}
 	}
 	reader := bufio.NewReader(os.Stdin)
 	line, err := reader.ReadString('\n')
@@ -156,6 +161,14 @@ func promptHITL(event agent.ChatEvent) error {
 		}
 	} else {
 		switch strings.ToLower(line) {
+		case "s":
+			if scoped {
+				decision = "allow_session"
+			}
+		case "a":
+			if scoped {
+				decision = "allow_always"
+			}
 		case "y", "yes", "allow", "允许", "同意":
 			decision = "allow"
 		case "n", "no", "deny", "拒绝", "取消":

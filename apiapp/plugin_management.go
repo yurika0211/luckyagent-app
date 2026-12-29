@@ -81,7 +81,7 @@ func summarizePlugin(item plugins.Installed) managedPlugin {
 			p.MCPServers = append(p.MCPServers, name)
 		}
 		p.HookCount = len(b.Hooks.PreToolUse) + len(b.Hooks.PostToolUse)
-		p.RequiresTrust = len(p.MCPServers) > 0 || p.HookCount > 0
+		p.RequiresTrust = b.Manifest.Credential != nil || len(p.MCPServers) > 0 || p.HookCount > 0
 	}
 	sort.Strings(p.Skills)
 	sort.Strings(p.Commands)
@@ -108,6 +108,8 @@ func (s *Server) pluginManager(create bool) (*plugins.Manager, error) {
 // registerPluginManagementRoutes is called before the shared authentication,
 // admission, rate limiting and logging middleware wrap the HTTP mux.
 func (s *Server) registerPluginManagementRoutes(mux *http.ServeMux) {
+	mux.HandleFunc(bindingPrefix, s.handleCredentialManagement)
+	mux.HandleFunc(rulePath, s.handleCredentialManagement)
 	mux.HandleFunc("/api/v1/plugins", s.handlePlugins)
 	mux.HandleFunc("/api/v1/plugins/", s.handlePlugin)
 }

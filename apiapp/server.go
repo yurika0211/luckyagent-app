@@ -246,8 +246,6 @@ func New(a *agent.Agent, cfg ServerConfig) *Server {
 			wsHub.SendToSession(sessionID, msg)
 		})
 	}
-	wsHandler.Start()
-	go wsHub.Run()
 
 	// v0.22.0: 多 Agent 协作
 	collabRegistry := collab.NewRegistry()
@@ -284,6 +282,9 @@ func New(a *agent.Agent, cfg ServerConfig) *Server {
 		telemetryStop:   telemetryStop,
 		pairing:         newPairingStore(),
 	}
+	wsHandler.SetCredentialContext(server.credentialContext)
+	wsHandler.Start()
+	go wsHub.Run()
 	if a != nil {
 		if a.Config() != nil {
 			homeDir := a.Config().HomeDir()

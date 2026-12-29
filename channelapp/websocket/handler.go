@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	transport "github.com/yurika0211/luckyagent-api"
 	"mime"
 	"net/url"
 	"os"
@@ -121,18 +122,19 @@ type clientReplayLock struct {
 
 // AgentHandler 将 WebSocket 消息桥接到 Agent Loop
 type AgentHandler struct {
-	agent         agentRuntime
-	pending       map[string]context.CancelFunc // sessionID → cancel
-	done          map[string]chan struct{}      // sessionID → handler goroutine completion
-	runners       map[string]*sessionRunner
-	cancelledWork map[string][]string
-	store         *runStore
-	eventSink     func(string, *Message)
-	lucky         *luckycollector.Lucky
-	uiTrees       map[string]map[string]uiTreeEntry
-	charts        *chartLifecycle
-	taskWaits     map[string]string
-	pendingCharts map[string]pendingChartApply
+	credentialContext func(context.Context, transport.Principal) context.Context
+	agent             agentRuntime
+	pending           map[string]context.CancelFunc // sessionID → cancel
+	done              map[string]chan struct{}      // sessionID → handler goroutine completion
+	runners           map[string]*sessionRunner
+	cancelledWork     map[string][]string
+	store             *runStore
+	eventSink         func(string, *Message)
+	lucky             *luckycollector.Lucky
+	uiTrees           map[string]map[string]uiTreeEntry
+	charts            *chartLifecycle
+	taskWaits         map[string]string
+	pendingCharts     map[string]pendingChartApply
 
 	recoveryMu      sync.Mutex
 	started         bool
@@ -716,7 +718,7 @@ func (h *AgentHandler) handleApprovalResponse(client *Client, msg *Message) {
 		client.TrySend(errMsg)
 		return
 	}
-	resolved, err := h.agent.RespondApprovalWithInput(context.Background(), data.Provider, data.RequestID, data.Decision, data.Input)
+	resolved, err := h.agent.RespondApprovalWithInput(h.approvalContext(context.Background(), client), data.Provider, data.RequestID, data.Decision, data.Input)
 	if err != nil {
 		errMsg, _ := NewMessage(TypeError, client.SessionID, ErrorData{Code: "APPROVAL_FAILED", Message: "resolve approval failed: " + err.Error()})
 		client.TrySend(errMsg)
@@ -1892,7 +1894,13 @@ func (h *AgentHandler) streamChatRunConcurrent(ctx context.Context, client *Clie
 			}
 			msg, _ := NewMessage(TypeApproval, client.SessionID, data)
 			msg.ParentID = parentID
-			h.emit(client, client.SessionID, runID, msg)
+			// Never persist or fan out a credential prompt to other clients in a room.
+			// Authenticated reconnects can retrieve a scoped view via HTTP.
+			if data.Kind == "credential" || data.Action == "credential_action" || data.Tool == "credential_find" || strings.Contains(data.Tool, "credential_") {
+				client.TrySend(msg)
+			} else {
+				h.emit(client, client.SessionID, runID, msg)
+			}
 
 		case agent.ChatEventToolCall:
 			if currentRound == 0 {
@@ -2923,4 +2931,15 @@ func classifyToolVisibility(reg *tool.Registry, name string) string {
 	default:
 		return "visible"
 	}
+}
+
+// SetCredentialContext is called once before the websocket hub starts.
+func (h *AgentHandler) SetCredentialContext(bind func(context.Context, transport.Principal) context.Context) {
+	h.credentialContext = bind
+}
+func (h *AgentHandler) approvalContext(ctx context.Context, c *Client) context.Context {
+	if c == nil || h.credentialContext == nil {
+		return ctx
+	}
+	return h.credentialContext(ctx, c.Principal())
 }
