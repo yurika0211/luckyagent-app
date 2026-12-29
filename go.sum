@@ -144,6 +144,8 @@ github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229090713-b05200212ba4 h1
 github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229090713-b05200212ba4/go.mod h1:PEDUiMrPHF/c1eJtisgxN7m8lEMThmhb/sIid8HFCqw=
 github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229091721-b0485622f9a9 h1:HhzmjhH/mKAh1k4neKKtegUymWIDqFduZQZGNTioIaE=
 github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229091721-b0485622f9a9/go.mod h1:nScPawinyj/TYqVRxxxthkvPC18E/lmeQh/5a7DeUyk=
+github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229092117-5c0282abe5c0 h1:mOOe7AyXp+arGwTbQG366GSz0rKF3XucJX76fDaGYXQ=
+github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229092117-5c0282abe5c0/go.mod h1:5GE0I0Yt3kIbaqTm+leDui5AXySirbXGk4ZxWGPUhKU=
 github.com/yurika0211/luckyagent-api v0.2.8 h1:mjZmKn9YRYG+dzwi36k5tM0VaHyH/4iXL3szsAdkEII=
 github.com/yurika0211/luckyagent-api v0.2.8/go.mod h1:tSNrrNiD4tIusOMIleY2GcnZTepBnn85S1GdRj1bvZ0=
 github.com/yurika0211/luckyagent-api v0.2.9-0.20261229090446-60c3617cf286 h1:ReafaTv96j9Qux8Mz+LH9faA157Iyej213yftshLEhw=
@@ -178,6 +180,8 @@ github.com/yurika0211/luckyagent-tools v0.2.14-0.20261227164618-32d62d54b9f1 h1:
 github.com/yurika0211/luckyagent-tools v0.2.14-0.20261227164618-32d62d54b9f1/go.mod h1:+He3c812hHjOjQaNXj4Mdje1A6F7kwkNwruYF8ld0sY=
 github.com/yurika0211/luckyagent-tools v0.2.14-0.20261229090532-7e18f2afd225 h1:NioLyoDjJcR+0RtXEAnkt1sSZEZ0m2X2V7iewMfvcmU=
 github.com/yurika0211/luckyagent-tools v0.2.14-0.20261229090532-7e18f2afd225/go.mod h1:+He3c812hHjOjQaNXj4Mdje1A6F7kwkNwruYF8ld0sY=
+github.com/yurika0211/luckyagent-tools v0.2.14-0.20261229092051-f0edd54810fd h1:Ib4qMZo9XL1IQeJDndMK3jNMbRB1PdVc9KbS7TTzcUI=
+github.com/yurika0211/luckyagent-tools v0.2.14-0.20261229092051-f0edd54810fd/go.mod h1:+He3c812hHjOjQaNXj4Mdje1A6F7kwkNwruYF8ld0sY=
 go.mongodb.org/mongo-driver/v2 v2.5.0 h1:yXUhImUjjAInNcpTcAlPHiT7bIXhshCTL3jVBkF3xaE=
 go.mongodb.org/mongo-driver/v2 v2.5.0/go.mod h1:yOI9kBsufol30iFsl1slpdq1I0eHPzybRWdyYUs8K/0=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=

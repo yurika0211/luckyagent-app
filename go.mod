@@ -12,7 +12,7 @@ require (
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.11.1
-	github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229091721-b0485622f9a9
+	github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229092117-5c0282abe5c0
 	github.com/yurika0211/luckyagent-orchestrator v0.1.5-0.20261227152715-2db236aa2343
 	github.com/yurika0211/luckyagent-plugins v0.1.1-0.20261229084233-a6655cf2c673
 	github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261229091138-dc7dd29a4330
@@ -77,7 +77,7 @@ require (
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
 	github.com/yurika0211/luckyagent-api v0.2.9-0.20261229090446-60c3617cf286
 	github.com/yurika0211/luckyagent-gateway v0.2.5-0.20261227164113-0cf4b3a0820d
-	github.com/yurika0211/luckyagent-tools v0.2.14-0.20261229090532-7e18f2afd225
+	github.com/yurika0211/luckyagent-tools v0.2.14-0.20261229092051-f0edd54810fd
 	go.mongodb.org/mongo-driver/v2 v2.5.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/otel/metric v1.43.0 // indirect
