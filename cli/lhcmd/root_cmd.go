@@ -152,7 +152,7 @@ func newRootCmd() *cobra.Command {
 			return runCredentialAdd(credentialCommandArgs{homeDir: mgr.HomeDir(), id: args[0], kind: kind, scope: scope})
 		},
 	}
-	credentialAddCmd.Flags().String("kind", "generic", "凭据类型，managed_http 接收隐藏 JSON，tencent_map_key 接收 WebService Key 并要求 --scope tencent-map")
+	credentialAddCmd.Flags().String("kind", "generic", "凭据类型，managed_http 接收隐藏 JSON，managed_mail accepts hidden NetEase account/client_code JSON with --scope netease-mail; tencent_map_key 接收 WebService Key 并要求 --scope tencent-map")
 	credentialAddCmd.Flags().String("scope", "default", "配置域")
 	credentialListCmd := &cobra.Command{
 		Use:   "list",

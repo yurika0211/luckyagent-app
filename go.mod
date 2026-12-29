@@ -12,10 +12,10 @@ require (
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.11.1
-	github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229124302-dbc2395e6e4b
+	github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229125110-0727f6c3ec74
 	github.com/yurika0211/luckyagent-orchestrator v0.1.5-0.20261229113918-188e627d960b
-	github.com/yurika0211/luckyagent-plugins v0.1.1-0.20261229121236-bbda072dc261
-	github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261229113652-6b407d946ef9
+	github.com/yurika0211/luckyagent-plugins v0.1.1-0.20261229124203-d54fc65cb151
+	github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261229124246-e31522512370
 	golang.org/x/sys v0.42.0
 	golang.org/x/term v0.41.0
 	google.golang.org/grpc v1.80.0
