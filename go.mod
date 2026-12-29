@@ -14,8 +14,8 @@ require (
 	github.com/stretchr/testify v1.11.1
 	github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229110543-eeae4a85fa24
 	github.com/yurika0211/luckyagent-orchestrator v0.1.5-0.20261227152715-2db236aa2343
-	github.com/yurika0211/luckyagent-plugins v0.1.1-0.20261229105751-b8c8e6a0fb5c
-	github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261229105924-f0ba3116ef7f
+	github.com/yurika0211/luckyagent-plugins v0.1.1-0.20261229114302-c0c6acc4c56b
+	github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261229114302-f78373ab385a
 	golang.org/x/term v0.41.0
 	google.golang.org/grpc v1.80.0
 	google.golang.org/protobuf v1.36.11

@@ -119,7 +119,11 @@ func (s *Server) handleCredentialManagement(w http.ResponseWriter, r *http.Reque
 			reject()
 			return
 		}
-		s.sendJSON(w, 200, map[string]any{"requirement": g, "kind": "managed_http", "state": state, "bound": store.PluginBound(ctx, g)})
+		kind := "managed_http"
+		if g.IsNetEaseMail() {
+			kind = credentials.NetEaseMailKind
+		}
+		s.sendJSON(w, 200, map[string]any{"requirement": g, "kind": kind, "state": state, "bound": store.PluginBound(ctx, g)})
 	case http.MethodPost:
 		var req struct {
 			ID      string `json:"credential_id"`

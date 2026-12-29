@@ -51,7 +51,11 @@ func credentialBindingCommands() []*cobra.Command {
 				if err != nil {
 					return credentials.ErrRestricted
 				}
-				return out.Encode(map[string]any{"requirement": g, "kind": "managed_http", "state": state, "bound": store.PluginBound(ctx, g)})
+				kind := "managed_http"
+				if g.IsNetEaseMail() {
+					kind = credentials.NetEaseMailKind
+				}
+				return out.Encode(map[string]any{"requirement": g, "kind": kind, "state": state, "bound": store.PluginBound(ctx, g)})
 			}
 			if !confirm || scope != g.Scope || digest != g.Digest {
 				return errors.New("review credential binding first and supply matching --digest, --scope and --confirm")
