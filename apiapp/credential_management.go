@@ -99,7 +99,7 @@ func (s *Server) handleCredentialManagement(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if r.Method == http.MethodDelete {
-		if store.UnbindPlugin(ctx, name) != nil {
+		if store.UnbindPluginFor(ctx, name, principal) != nil {
 			reject()
 			return
 		}
@@ -107,13 +107,19 @@ func (s *Server) handleCredentialManagement(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	g, err := agent.ResolvePluginGrant(home, name)
+	g = g.ForPrincipal(principal)
 	if err != nil {
 		reject()
 		return
 	}
 	switch r.Method {
 	case http.MethodGet:
-		s.sendJSON(w, 200, map[string]any{"requirement": g, "bound": store.PluginBound(ctx, g)})
+		state, err := store.PluginBindingState(ctx, g)
+		if err != nil {
+			reject()
+			return
+		}
+		s.sendJSON(w, 200, map[string]any{"requirement": g, "kind": "managed_http", "state": state, "bound": store.PluginBound(ctx, g)})
 	case http.MethodPost:
 		var req struct {
 			ID      string `json:"credential_id"`

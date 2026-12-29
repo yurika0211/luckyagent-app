@@ -42,11 +42,16 @@ func credentialBindingCommands() []*cobra.Command {
 				return store.UnbindPlugin(ctx, args[0])
 			}
 			g, err := agent.ResolvePluginGrant(mgr.HomeDir(), args[0])
+			g = g.ForPrincipal("local-cli")
 			if err != nil {
 				return credentials.ErrRestricted
 			}
 			if cmd.Name() == "binding" {
-				return out.Encode(map[string]any{"requirement": g, "bound": store.PluginBound(ctx, g)})
+				state, err := store.PluginBindingState(ctx, g)
+				if err != nil {
+					return credentials.ErrRestricted
+				}
+				return out.Encode(map[string]any{"requirement": g, "kind": "managed_http", "state": state, "bound": store.PluginBound(ctx, g)})
 			}
 			if !confirm || scope != g.Scope || digest != g.Digest {
 				return errors.New("review credential binding first and supply matching --digest, --scope and --confirm")

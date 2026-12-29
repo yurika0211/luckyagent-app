@@ -75,12 +75,27 @@ func TestCredentialManagement(t *testing.T) {
 	bind(true, "wrong", "work", 409)
 	bind(true, item.Entry.Digest, "other", 409)
 	bind(true, item.Entry.Digest, "work", 200)
+	if !strings.Contains(request("GET", target, "", 200), `"state":"active"`) {
+		t.Fatal("inactive slot")
+	}
+	key = "fixture-other"
+	if !strings.Contains(request("GET", target, "", 200), `"state":"unbound"`) {
+		t.Fatal("foreign binding visible")
+	}
+	request("DELETE", target, "", 409)
+	key = "fixture-owner"
 	bind(true, item.Entry.Digest, "work", 409)
 	if err = mgr.Enable("demo", false); err != nil {
 		t.Fatal(err)
 	}
 	request("GET", target, "", 409)
 	request("DELETE", target, "", 200)
+	if err = mgr.Enable("demo", true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(request("GET", target, "", 200), `"state":"revoked"`) {
+		t.Fatal("lost revocation state")
+	}
 	if items, err := store.List(ctx); err != nil || len(items) != 1 {
 		t.Fatal("unbind changed credential")
 	}
