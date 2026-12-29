@@ -102,6 +102,7 @@ func (s *Server) pluginManager(create bool) (*plugins.Manager, error) {
 		} else if err != nil {
 			return nil, err
 		}
+		return plugins.OpenHostManager(home)
 	}
 	return plugins.NewHostManager(home)
 }
