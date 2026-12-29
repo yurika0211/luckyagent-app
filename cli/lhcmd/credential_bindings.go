@@ -59,9 +59,9 @@ func credentialBindingCommands() []*cobra.Command {
 			return store.BindPlugin(ctx, g, args[1])
 		}}
 	}
-	bind := makeCmd("bind <plugin> <credential_id>", "将已核验的插件绑定到已有的只读 HTTP 凭据", 2)
+	bind := makeCmd("bind <plugin> <credential_id>", "将已核验的插件绑定到支持对应操作的加密凭据", 2)
 	bind.Flags().StringVar(&digest, "digest", "", "已核验插件摘要")
 	bind.Flags().StringVar(&scope, "scope", "", "已核验凭据范围")
 	bind.Flags().BoolVar(&confirm, "confirm", false, "确认此版本、范围与声明的操作")
-	return []*cobra.Command{makeCmd("binding <plugin>", "检查插件凭据要求和绑定状态", 1), bind, makeCmd("unbind <plugin>", "仅撤销该插件绑定", 1), makeCmd("rules", "查看仍在期限内的授权规则", 0), makeCmd("revoke-rule <id>", "撤销指定凭据授权规则", 1)}
+	return append(tencentMapCredentialCommands(), makeCmd("binding <plugin>", "检查插件凭据要求和绑定状态", 1), bind, makeCmd("unbind <plugin>", "仅撤销该插件绑定", 1), makeCmd("rules", "查看仍在期限内的授权规则", 0), makeCmd("revoke-rule <id>", "撤销指定凭据授权规则", 1))
 }

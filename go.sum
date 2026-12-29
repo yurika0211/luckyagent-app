@@ -150,6 +150,8 @@ github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229093126-7d3c27921dec h1
 github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229093126-7d3c27921dec/go.mod h1:1iIUruRUCns6wvXq/U7/tKe2pAJW+pa0jULFxV2AdwQ=
 github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229095119-043764463b34 h1:brroznoIYBZHEWHIhPh+IflWca5E5tmWEiT8Xz0sdCA=
 github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229095119-043764463b34/go.mod h1:1iIUruRUCns6wvXq/U7/tKe2pAJW+pa0jULFxV2AdwQ=
+github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229110543-eeae4a85fa24 h1:B82Lz10XG+Tf8Yiv4FyoBSLJMRn+y1sv5neo0zC7rbQ=
+github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229110543-eeae4a85fa24/go.mod h1:sO0El3i8cvic1Pz3oOpbXlcdCQkiqrh1v3QnxIITwDs=
 github.com/yurika0211/luckyagent-api v0.2.8 h1:mjZmKn9YRYG+dzwi36k5tM0VaHyH/4iXL3szsAdkEII=
 github.com/yurika0211/luckyagent-api v0.2.8/go.mod h1:tSNrrNiD4tIusOMIleY2GcnZTepBnn85S1GdRj1bvZ0=
 github.com/yurika0211/luckyagent-api v0.2.9-0.20261229090446-60c3617cf286 h1:ReafaTv96j9Qux8Mz+LH9faA157Iyej213yftshLEhw=
@@ -166,6 +168,8 @@ github.com/yurika0211/luckyagent-plugins v0.1.0 h1:YcwLLk92KEbF5p2dffMTYk4BN1VD0
 github.com/yurika0211/luckyagent-plugins v0.1.0/go.mod h1:EXtG1c3oNR6yoN1s+cOUY9Zm9ZhuKcm2139iwCEreVY=
 github.com/yurika0211/luckyagent-plugins v0.1.1-0.20261229084233-a6655cf2c673 h1:Dhr8DDrVhf77jy1bmTMqMUOS5PVGbzQbVnrHQiw0zD4=
 github.com/yurika0211/luckyagent-plugins v0.1.1-0.20261229084233-a6655cf2c673/go.mod h1:EXtG1c3oNR6yoN1s+cOUY9Zm9ZhuKcm2139iwCEreVY=
+github.com/yurika0211/luckyagent-plugins v0.1.1-0.20261229105751-b8c8e6a0fb5c h1:hNI+0GU0hONImpmZBrwUxe9lyopOLi9x4qBD+kCXWa8=
+github.com/yurika0211/luckyagent-plugins v0.1.1-0.20261229105751-b8c8e6a0fb5c/go.mod h1:EXtG1c3oNR6yoN1s+cOUY9Zm9ZhuKcm2139iwCEreVY=
 github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261225185923-89af598f290e h1:Xt9CCJSaD1EYS+DIzCm0LFxPq3ays0KlTVo96UmtIeg=
 github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261225185923-89af598f290e/go.mod h1:FR0UHzKSQILFpZe4w+kxbngxav/U8pny3i0Xe2JY0G0=
 github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261227121953-1e91104ff8a8 h1:RJy///tyAnYZU9W6PvvXr4wDo7eKYFgvuujB2pm/ZAs=
@@ -178,6 +182,8 @@ github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261229091138-dc7dd29a4330 h
 github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261229091138-dc7dd29a4330/go.mod h1:XnPIef0h7RB9CaRra0IJtZRXxAhXJqB1N+viZYVsABk=
 github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261229092909-2b7e50f545a7 h1:bO92J8Nm4rVXaHo3ybzqN543HTAwbeiiYWvCUNuDDTE=
 github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261229092909-2b7e50f545a7/go.mod h1:XnPIef0h7RB9CaRra0IJtZRXxAhXJqB1N+viZYVsABk=
+github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261229105924-f0ba3116ef7f h1:khNc5f1dLThSuaq0uUmSa1l5KdeM/2Zm22PSLu8W8Sc=
+github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261229105924-f0ba3116ef7f/go.mod h1:pK57ozLp2qZ9noiU92iMOzvyUMgpu1YLUcldknhYCnM=
 github.com/yurika0211/luckyagent-tools v0.2.14-0.20261225185924-5474a152c5c9 h1:fAaPdVwQwliDThcRKTy4vyRCkC4OJn9PkKVr9G/efB4=
 github.com/yurika0211/luckyagent-tools v0.2.14-0.20261225185924-5474a152c5c9/go.mod h1:+He3c812hHjOjQaNXj4Mdje1A6F7kwkNwruYF8ld0sY=
 github.com/yurika0211/luckyagent-tools v0.2.14-0.20261227121904-ce941c0a0048 h1:MfHFh6nPVpjvwjL/OkTxjOWl+TuN03CaeC1afAjAof0=
@@ -188,6 +194,8 @@ github.com/yurika0211/luckyagent-tools v0.2.14-0.20261229090532-7e18f2afd225 h1:
 github.com/yurika0211/luckyagent-tools v0.2.14-0.20261229090532-7e18f2afd225/go.mod h1:+He3c812hHjOjQaNXj4Mdje1A6F7kwkNwruYF8ld0sY=
 github.com/yurika0211/luckyagent-tools v0.2.14-0.20261229092051-f0edd54810fd h1:Ib4qMZo9XL1IQeJDndMK3jNMbRB1PdVc9KbS7TTzcUI=
 github.com/yurika0211/luckyagent-tools v0.2.14-0.20261229092051-f0edd54810fd/go.mod h1:+He3c812hHjOjQaNXj4Mdje1A6F7kwkNwruYF8ld0sY=
+github.com/yurika0211/luckyagent-tools v0.2.14-0.20261229105733-8fac69d67343 h1:2cptdXkjmXK/1+jjz4Rl5TmbZ3b/3MtoQQE5M9gdn6k=
+github.com/yurika0211/luckyagent-tools v0.2.14-0.20261229105733-8fac69d67343/go.mod h1:+He3c812hHjOjQaNXj4Mdje1A6F7kwkNwruYF8ld0sY=
 go.mongodb.org/mongo-driver/v2 v2.5.0 h1:yXUhImUjjAInNcpTcAlPHiT7bIXhshCTL3jVBkF3xaE=
 go.mongodb.org/mongo-driver/v2 v2.5.0/go.mod h1:yOI9kBsufol30iFsl1slpdq1I0eHPzybRWdyYUs8K/0=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=
