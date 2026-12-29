@@ -820,6 +820,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := s.registerChatCancellation(parentCtx, sessionID)
 	defer cancel()
 	runID := "http-" + rand.Text()
+	loopCfg.RunID = runID
 	sequence := 0
 	writeFrame := func(frame map[string]any) error {
 		sequence++
@@ -2210,6 +2211,18 @@ func chatEventFrame(event agent.ChatEvent) map[string]any {
 		"error":       nil,
 		"created_at":  event.CreatedAt,
 		"usage":       event.Usage,
+	}
+	if (event.Type == agent.ChatEventToolCall || event.Type == agent.ChatEventToolResult) && event.ToolCallID != "" {
+		frame["tool_call_id"] = event.ToolCallID
+	}
+	if event.Type == agent.ChatEventToolResult {
+		frame["success"] = appservice.ToolResultSucceeded(event.ToolStatus, event.Result)
+		if event.ToolStatus != "" {
+			frame["status"] = event.ToolStatus
+		}
+		if event.ToolStatus == agent.ToolStatusSchemaQueued {
+			frame["display"] = appservice.ToolSchemaQueuedDisplay
+		}
 	}
 	if event.Err != nil {
 		frame["error"] = event.Err.Error()

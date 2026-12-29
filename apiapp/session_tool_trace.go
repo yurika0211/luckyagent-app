@@ -6,6 +6,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/yurika0211/lucky-agent/agent"
+	"github.com/yurika0211/luckyagent-app/appservice"
 	"github.com/yurika0211/luckyagent-runtime/provider"
 	"github.com/yurika0211/luckyagent-runtime/session"
 	"github.com/yurika0211/luckyagent-runtime/tool"
@@ -51,8 +53,11 @@ func (s *Server) handleSessionToolTrace(w http.ResponseWriter, r *http.Request, 
 	successes := 0
 	failures := 0
 	pending := 0
+	queued := 0
 	for _, record := range allRecords {
-		if record.Status == "pending" {
+		if record.Status == agent.ToolStatusSchemaQueued {
+			queued++
+		} else if record.Status == "pending" {
 			pending++
 		} else if record.Success {
 			successes++
@@ -77,6 +82,7 @@ func (s *Server) handleSessionToolTrace(w http.ResponseWriter, r *http.Request, 
 		"successes":     successes,
 		"failures":      failures,
 		"pending_calls": pending,
+		"queued_calls":  queued,
 		"success_rate":  rate,
 		"limit":         limit,
 		"offset":        offset,
@@ -123,8 +129,13 @@ const (
 	traceErrorMaxChars      = 1024
 )
 
-func truncateTraceRecords(records []tool.TraceRecord) []tool.TraceRecord {
-	result := make([]tool.TraceRecord, len(records))
+type sessionTraceRecord struct {
+	tool.TraceRecord
+	RunID string `json:"run_id,omitempty"`
+}
+
+func truncateTraceRecords(records []sessionTraceRecord) []sessionTraceRecord {
+	result := make([]sessionTraceRecord, len(records))
 	for i, record := range records {
 		record.Arguments = truncateTraceText(record.Arguments, traceArgumentMaxChars)
 		record.Result = truncateTraceText(record.Result, traceResultMaxChars)
@@ -147,27 +158,38 @@ func truncateTraceText(text string, maxChars int) string {
 	return string([]rune(text)[:keep]) + marker
 }
 
-func sessionToolTraceRecords(messages []provider.Message, templateSets ...map[string]string) []tool.TraceRecord {
-	records := make([]tool.TraceRecord, 0)
+func sessionToolTraceRecords(messages []provider.Message, templateSets ...map[string]string) []sessionTraceRecord {
+	records := make([]sessionTraceRecord, 0)
 	var templates map[string]string
 	if len(templateSets) > 0 {
 		templates = templateSets[0]
 	}
-	pendingByID := make(map[string]int)
-	pendingByName := make(map[string][]int)
-
+	// A call ID identifies an attempt only within its run. Older messages
+	// may lack both IDs; limit their name-based matching to the current turn.
+	type key struct{ run, id string }
+	pending := make(map[key]int)
+	legacy := make(map[string][]int)
 	for _, message := range messages {
+		if message.Role == "user" {
+			for _, calls := range legacy {
+				for _, idx := range calls {
+					delete(pending, key{id: records[idx].ID})
+				}
+			}
+			clear(legacy)
+		}
 		if message.Role == "assistant" {
 			for _, call := range message.ToolCalls {
 				record := tool.NewTraceRecordWithTemplates(call.Name, call.Arguments, "", 0, templates)
 				record.ID, record.Status, record.Success = call.ID, "pending", false
-				records = append(records, record)
+				records = append(records, sessionTraceRecord{TraceRecord: record, RunID: message.RunID})
 				index := len(records) - 1
 				if call.ID != "" {
-					pendingByID[call.ID] = index
+					pending[key{message.RunID, call.ID}] = index
 				}
-				name := strings.TrimSpace(call.Name)
-				pendingByName[name] = append(pendingByName[name], index)
+				if message.RunID == "" {
+					legacy[record.Name] = append(legacy[record.Name], index)
+				}
 			}
 			continue
 		}
@@ -175,27 +197,40 @@ func sessionToolTraceRecords(messages []provider.Message, templateSets ...map[st
 			continue
 		}
 
-		index, found := pendingByID[message.ToolCallID]
-		if !found {
-			name := strings.TrimSpace(message.Name)
-			for _, candidate := range pendingByName[name] {
+		id, name, args := message.ToolCallID, strings.TrimSpace(message.Name), ""
+		index, found := pending[key{message.RunID, id}]
+		if !found && message.RunID == "" && id == "" {
+			for _, candidate := range legacy[name] {
 				if records[candidate].Status == "pending" {
 					index, found = candidate, true
 					break
 				}
 			}
 		}
-		duration := time.Duration(message.DurationMS) * time.Millisecond
-		if !found {
-			record := tool.NewTraceRecordWithTemplates(message.Name, "", message.Content, duration, templates)
-			record.ID = message.ToolCallID
-			records = append(records, record)
-			continue
+		if found {
+			call := records[index]
+			id, name, args = call.ID, call.Name, call.Arguments
+			delete(pending, key{message.RunID, id})
 		}
-
-		id := records[index].ID
-		records[index] = tool.NewTraceRecordWithTemplates(records[index].Name, records[index].Arguments, message.Content, duration, templates)
-		records[index].ID = id
+		duration := time.Duration(message.DurationMS) * time.Millisecond
+		record := tool.NewTraceRecordWithTemplates(name, args, message.Content, duration, templates)
+		record.ID = id
+		if message.Status == agent.ToolStatusSchemaQueued {
+			// Never infer this from content, tool templates or error prefixes.
+			record.Status = message.Status
+			record.Success = false
+			record.Error = ""
+			record.Annotation = appservice.ToolSchemaQueuedDisplay
+		} else if message.Status != "" {
+			record.Status = message.Status
+			record.Success = record.Success && appservice.ToolResultSucceeded(message.Status, message.Content)
+		}
+		entry := sessionTraceRecord{TraceRecord: record, RunID: message.RunID}
+		if found {
+			records[index] = entry
+		} else {
+			records = append(records, entry)
+		}
 	}
 	return records
 }

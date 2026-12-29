@@ -1718,10 +1718,12 @@ func (h *AgentHandler) streamChatRunConcurrent(ctx context.Context, client *Clie
 	ctx = h.bindRetrievalConnection(ctx, client, sess, execSess)
 	turn := agent.MultimodalUserTurnInput(data.Message, data.Attachments)
 	var streamCh <-chan agent.ChatEvent
+	cfg := h.chatLoopConfig(data)
+	cfg.RunID = runID
 	if runtime, ok := h.agent.(boundStreamRuntime); ok && execSess != nil {
-		streamCh, err = runtime.ChatWithSessionStreamForSession(ctx, execSess, turn, h.chatLoopConfig(data))
+		streamCh, err = runtime.ChatWithSessionStreamForSession(ctx, execSess, turn, cfg)
 	} else if runtime, ok := h.agent.(loopConfigRuntime); ok {
-		streamCh, err = runtime.ChatWithSessionStreamInputWithLoopConfig(ctx, sessionID, turn, h.chatLoopConfig(data))
+		streamCh, err = runtime.ChatWithSessionStreamInputWithLoopConfig(ctx, sessionID, turn, cfg)
 	} else {
 		streamCh, err = h.agent.ChatWithSessionStreamInput(ctx, sessionID, turn)
 	}
@@ -1909,6 +1911,7 @@ func (h *AgentHandler) streamChatRunConcurrent(ctx context.Context, client *Clie
 			toolSeq++
 			groupID := fmt.Sprintf("round-%d", currentRound)
 			step := toolStepState{
+				ToolCallID: evt.ToolCallID,
 				Name:       evt.Name,
 				GroupID:    groupID,
 				StepID:     fmt.Sprintf("%s-tool-%d", groupID, toolSeq),
@@ -1918,16 +1921,19 @@ func (h *AgentHandler) streamChatRunConcurrent(ctx context.Context, client *Clie
 			if progressSummaryEnabled {
 				roundObservations = append(roundObservations, fmt.Sprintf("Tool call: %s", formatToolCallDisplay(evt.Name, evt.Args)))
 			}
-			msg, _ := NewMessage(TypeToolCall, client.SessionID, ToolCallData{
-				Name:       evt.Name,
-				Params:     parseToolParams(evt.Args),
-				Args:       evt.Args,
-				Display:    formatToolCallDisplay(evt.Name, evt.Args),
-				Phase:      "start",
-				Round:      currentRound,
-				GroupID:    step.GroupID,
-				StepID:     step.StepID,
-				Visibility: step.Visibility,
+			msg, _ := NewMessage(TypeToolCall, client.SessionID, toolCallEventData{
+				ToolCallID: evt.ToolCallID,
+				ToolCallData: ToolCallData{
+					Name:       evt.Name,
+					Params:     parseToolParams(evt.Args),
+					Args:       evt.Args,
+					Display:    formatToolCallDisplay(evt.Name, evt.Args),
+					Phase:      "start",
+					Round:      currentRound,
+					GroupID:    step.GroupID,
+					StepID:     step.StepID,
+					Visibility: step.Visibility,
+				},
 			})
 			msg.ParentID = parentID
 			h.emit(client, client.SessionID, runID, msg)
@@ -1936,27 +1942,41 @@ func (h *AgentHandler) streamChatRunConcurrent(ctx context.Context, client *Clie
 			if currentRound == 0 {
 				currentRound = 1
 			}
-			step := matchPendingToolStep(&pendingSteps, evt.Name, currentRound)
-			attachments := h.attachmentsFromToolResult(evt.Name, evt.Result)
-			turnAttachments = appendUniqueAttachments(turnAttachments, attachments...)
+			step := matchPendingToolStep(&pendingSteps, evt.Name, evt.ToolCallID, currentRound)
+			output := evt.Result
+			var attachments []gateway.Attachment
+			var display string
+			if evt.ToolStatus == agent.ToolStatusSchemaQueued {
+				// No tool ran. Do not derive an artifact or a failure summary.
+				display = appservice.ToolSchemaQueuedDisplay
+				output = display
+			} else {
+				display = formatToolResultDisplay(evt.Name, evt.Result)
+				attachments = h.attachmentsFromToolResult(evt.Name, evt.Result)
+				turnAttachments = appendUniqueAttachments(turnAttachments, attachments...)
+			}
 			if progressSummaryEnabled {
-				result := strings.TrimSpace(evt.Result)
+				result := strings.TrimSpace(output)
 				if len(result) > 600 {
 					result = result[:600] + "..."
 				}
 				roundObservations = append(roundObservations, fmt.Sprintf("Tool result (%s): %s", evt.Name, result))
 			}
-			msg, _ := NewMessage(TypeToolResult, client.SessionID, ToolResultData{
-				Name:        evt.Name,
-				Success:     !looksLikeToolError(evt.Result),
-				Output:      evt.Result,
-				Display:     formatToolResultDisplay(evt.Name, evt.Result),
-				Round:       currentRound,
-				GroupID:     step.GroupID,
-				StepID:      step.StepID,
-				Visibility:  step.Visibility,
-				Attachments: attachments,
-				DurationMS:  evt.Duration.Milliseconds(),
+			msg, _ := NewMessage(TypeToolResult, client.SessionID, toolResultEventData{
+				ToolCallID: evt.ToolCallID,
+				Status:     evt.ToolStatus,
+				ToolResultData: ToolResultData{
+					Name:        evt.Name,
+					Success:     appservice.ToolResultSucceeded(evt.ToolStatus, evt.Result),
+					Output:      evt.Result,
+					Display:     display,
+					Round:       currentRound,
+					GroupID:     step.GroupID,
+					StepID:      step.StepID,
+					Visibility:  step.Visibility,
+					Attachments: attachments,
+					DurationMS:  evt.Duration.Milliseconds(),
+				},
 			})
 			msg.ParentID = parentID
 			h.emit(client, client.SessionID, runID, msg)
@@ -2855,40 +2875,46 @@ func formatToolResultDisplay(name, result string) string {
 	return fmt.Sprintf("%s: %s", name, trimmed)
 }
 
-func looksLikeToolError(result string) bool {
-	result = strings.TrimSpace(strings.ToLower(result))
-	return strings.HasPrefix(result, "error:")
+// Keep the public transport aliases source-compatible. New fields are
+// optional so clients can replay older frames without inventing call IDs.
+type toolCallEventData struct {
+	ToolCallData
+	ToolCallID string `json:"tool_call_id,omitempty"`
+}
+
+type toolResultEventData struct {
+	ToolResultData
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	Status     string `json:"status,omitempty"`
 }
 
 type toolStepState struct {
 	Name       string
+	ToolCallID string
 	GroupID    string
 	StepID     string
 	Visibility string
 }
 
-func matchPendingToolStep(pending *[]toolStepState, name string, round int) toolStepState {
-	if pending == nil || len(*pending) == 0 {
-		groupID := fmt.Sprintf("round-%d", max(round, 1))
-		return toolStepState{
-			Name:       name,
-			GroupID:    groupID,
-			StepID:     fmt.Sprintf("%s-tool-unknown", groupID),
-			Visibility: "visible",
+func matchPendingToolStep(pending *[]toolStepState, name, callID string, round int) toolStepState {
+	// pending belongs to this run only. Never consume a different step to
+	// resolve an unmatched event (for example a separate memory trace).
+	if pending != nil {
+		steps := *pending
+		for i, step := range steps {
+			if step.Name == name && step.ToolCallID == callID {
+				*pending = append(steps[:i], steps[i+1:]...)
+				return step
+			}
 		}
 	}
-
-	steps := *pending
-	idx := 0
-	for i, step := range steps {
-		if step.Name == name {
-			idx = i
-			break
-		}
+	groupID := fmt.Sprintf("round-%d", max(round, 1))
+	return toolStepState{
+		Name:       name,
+		GroupID:    groupID,
+		StepID:     groupID + "-tool-unknown",
+		Visibility: "visible",
 	}
-	matched := steps[idx]
-	*pending = append(steps[:idx], steps[idx+1:]...)
-	return matched
 }
 
 func (h *AgentHandler) toolVisibility(name string) string {
