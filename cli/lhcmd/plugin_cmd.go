@@ -52,7 +52,7 @@ func newPluginCmd() *cobra.Command {
 			}
 			return mgr.HomeDir(), nil
 		},
-		manager: func(root string) (pluginCommandManager, error) { return plugins.NewManager(root) },
+		manager: func(root string) (pluginCommandManager, error) { return plugins.NewHostManager(filepath.Dir(root)) },
 		read:    plugins.Read,
 		search:  plugins.SearchMarketplace,
 	})
@@ -199,6 +199,7 @@ func newPluginCmdWithDeps(deps pluginCommandDeps) *cobra.Command {
 			}
 			opts := pluginInstallOptions(cmd, replace)
 			opts.ExpectedDigest = digest
+			opts.TencentMapAPI, _ = cmd.Flags().GetBool("tencent-map-api")
 			source := args[0]
 			marketplace, _ := cmd.Flags().GetString("marketplace")
 			if strings.TrimSpace(marketplace) != "" {
@@ -239,6 +240,7 @@ func newPluginCmdWithDeps(deps pluginCommandDeps) *cobra.Command {
 	addPluginSourceFlags(installCmd)
 	installCmd.Flags().Bool("replace", false, "以已审核摘要替换已安装版本并保留启用状态")
 	installCmd.Flags().String("expected-digest", "", "仅接受与此已审核摘要一致的快照")
+	installCmd.Flags().Bool("tencent-map-api", false, "仅将已审核的腾讯地图 broker 安装到 API 专用目录")
 	installCmd.Flags().String("marketplace", "", "从指定 marketplace 按插件名称精确安装")
 	updateCmd := &cobra.Command{Use: "update <name>", Short: "从已记录来源重新安装；新版本需重新信任", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
