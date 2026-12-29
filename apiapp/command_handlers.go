@@ -94,6 +94,10 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request) {
 			s.sendError(w, "command is required", http.StatusBadRequest, "")
 			return
 		}
+		if !s.canReadConversation(r, strings.TrimSpace(req.SessionID)) {
+			s.sendError(w, "session not found", http.StatusNotFound, "")
+			return
+		}
 		output, err := s.runCommand(r.Context(), name, strings.TrimSpace(req.Args), strings.TrimSpace(req.SessionID))
 		if err != nil {
 			s.sendJSON(w, http.StatusOK, map[string]interface{}{

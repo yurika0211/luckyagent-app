@@ -195,6 +195,17 @@ func (s *Server) prepareChat(ctx context.Context, req *ChatRequest) (*session.Se
 	loopCfg.Source = "grpc"
 	id := strings.TrimSpace(req.SessionId)
 	if id != "" {
+		// The legacy gRPC chat surface has no conversation-owner binding.
+		// Scoped conversations can be addressed through the HTTP/WS entry.
+		if strings.HasPrefix(id, session.MainConversationPrefix) {
+			return nil, loopCfg, status.Error(codes.NotFound, "session not found")
+		}
+		if kit := s.agent.Autonomy(); kit != nil && kit.Queue() != nil {
+			if task, ok := kit.Queue().DeliveryByExecution(id); ok &&
+				strings.HasPrefix(task.DeliverySessionID, session.MainConversationPrefix) {
+				return nil, loopCfg, status.Error(codes.NotFound, "session not found")
+			}
+		}
 		sess, ok := s.agent.Sessions().Get(id)
 		if !ok {
 			return nil, loopCfg, status.Errorf(codes.NotFound, "session not found: %s", id)
