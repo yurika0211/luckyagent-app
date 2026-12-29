@@ -3,6 +3,7 @@ package lhcmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -191,7 +192,13 @@ func newPluginCmdWithDeps(deps pluginCommandDeps) *cobra.Command {
 
 	installCmd := &cobra.Command{Use: "install <source>", Short: "从本地目录或 Git 安装插件", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			opts := pluginInstallOptions(cmd, false)
+			replace, _ := cmd.Flags().GetBool("replace")
+			digest, _ := cmd.Flags().GetString("expected-digest")
+			if replace && digest == "" {
+				return errors.New("--replace requires the reviewed --expected-digest")
+			}
+			opts := pluginInstallOptions(cmd, replace)
+			opts.ExpectedDigest = digest
 			source := args[0]
 			marketplace, _ := cmd.Flags().GetString("marketplace")
 			if strings.TrimSpace(marketplace) != "" {
@@ -230,6 +237,8 @@ func newPluginCmdWithDeps(deps pluginCommandDeps) *cobra.Command {
 			return changed(cmd, "install", item.Entry.Name, &item, nil)
 		}}
 	addPluginSourceFlags(installCmd)
+	installCmd.Flags().Bool("replace", false, "以已审核摘要替换已安装版本并保留启用状态")
+	installCmd.Flags().String("expected-digest", "", "仅接受与此已审核摘要一致的快照")
 	installCmd.Flags().String("marketplace", "", "从指定 marketplace 按插件名称精确安装")
 	updateCmd := &cobra.Command{Use: "update <name>", Short: "从已记录来源重新安装；新版本需重新信任", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
