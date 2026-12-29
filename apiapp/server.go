@@ -110,6 +110,7 @@ type Server struct {
 	deliverableLinks *deliverableLinkStore
 
 	// Proactive behavior M0-M2 pipeline, store, ingress, and session ownership.
+	conversations        *conversationService
 	behaviorStore        *behavior.Store
 	recommendationReads  recommendationReadMetrics
 	behaviorCollector    *behavior.Collector
@@ -294,6 +295,7 @@ func New(a *agent.Agent, cfg ServerConfig) *Server {
 			} else {
 				server.perfDiagnostics = store
 			}
+			server.initConversations(homeDir)
 			linkStore, err := openDeliverableLinkStore(homeDir)
 			if err != nil {
 				logger.Warn("deliverable link storage unavailable", "error", err)
@@ -302,6 +304,7 @@ func New(a *agent.Agent, cfg ServerConfig) *Server {
 			}
 		}
 		server.initProactiveBehavior()
+		server.startConversationProjection()
 	}
 	return server
 }
@@ -489,6 +492,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/v1/voice", s.handleVoice)
 	mux.HandleFunc("/api/v1/mcp/servers", s.handleMCPServers)
 	mux.HandleFunc("/api/v1/diagnostics/perf", s.handlePerfDiagnostics)
+	mux.HandleFunc(transport.MainConversationPath, s.handleMainConversation)
 	s.registerProactiveBehaviorRoutes(mux)
 	s.registerPluginManagementRoutes(mux)
 	s.registerConsoleRoutes(mux)
@@ -576,6 +580,7 @@ func (s *Server) Stop() error {
 		s.wsHub.Stop()
 	}
 	if !running || httpServer == nil {
+		s.stopConversationProjection()
 		if s.perfDiagnostics != nil {
 			if err := s.perfDiagnostics.close(); err != nil && gatewayErr == nil {
 				gatewayErr = err
@@ -583,6 +588,9 @@ func (s *Server) Stop() error {
 			s.perfDiagnostics = nil
 		}
 		if err := s.closeProactiveBehavior(); err != nil && gatewayErr == nil {
+			gatewayErr = err
+		}
+		if err := s.closeConversations(); err != nil && gatewayErr == nil {
 			gatewayErr = err
 		}
 		return gatewayErr
@@ -596,6 +604,7 @@ func (s *Server) Stop() error {
 	if err := httpServer.Shutdown(ctx); err != nil {
 		return fmt.Errorf("shutdown server: %w", err)
 	}
+	s.stopConversationProjection()
 	if s.telemetryStop != nil {
 		if err := s.telemetryStop(ctx); err != nil {
 			logger.Warn("telemetry shutdown failed", "error", err)
@@ -611,6 +620,9 @@ func (s *Server) Stop() error {
 		gatewayErr = err
 	}
 
+	if err := s.closeConversations(); err != nil && gatewayErr == nil {
+		gatewayErr = err
+	}
 	s.mu.Lock()
 	s.running = false
 	s.mu.Unlock()
@@ -718,7 +730,7 @@ func metricsPrometheusBody(s *Server) string {
 	if s == nil || s.metrics == nil {
 		return ""
 	}
-	body := s.metrics.ExportPrometheus() + s.recommendationReads.prometheus()
+	body := s.metrics.ExportPrometheus() + s.recommendationReads.prometheus() + s.conversationMetrics()
 	if s.agent == nil {
 		return body
 	}
@@ -756,7 +768,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		s.sendError(w, "message is required", http.StatusBadRequest, "")
 		return
 	}
-	sess, ok := s.resolveChatSession(w, req.SessionID)
+	sess, ok := s.resolveChatSession(w, r, req.SessionID)
 	if !ok {
 		return
 	}
@@ -961,7 +973,7 @@ func (s *Server) handleChatSync(w http.ResponseWriter, r *http.Request) {
 		s.sendError(w, "message is required", http.StatusBadRequest, "")
 		return
 	}
-	sess, ok := s.resolveChatSession(w, req.SessionID)
+	sess, ok := s.resolveChatSession(w, r, req.SessionID)
 	if !ok {
 		return
 	}
@@ -1232,6 +1244,13 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			HasUnreadTasks bool       `json:"has_unread_tasks,omitempty"`
 		}
 
+		visible := sessions[:0]
+		for _, sess := range sessions {
+			if s.canReadConversation(r, sess.ID) {
+				visible = append(visible, sess)
+			}
+		}
+		sessions = visible
 		total := len(sessions)
 		start := minInt(offset, total)
 		end := minInt(start+limit, total)
@@ -1280,7 +1299,12 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		sess := s.agent.Sessions().Ensure(strings.TrimSpace(body.ID))
+		id := strings.TrimSpace(body.ID)
+		if !s.canReadConversation(r, id) {
+			s.sendError(w, "session not found", http.StatusNotFound, "")
+			return
+		}
+		sess := s.agent.Sessions().Ensure(id)
 		if sess == nil {
 			s.sendError(w, "create session failed", http.StatusInternalServerError, "")
 			return
@@ -1321,6 +1345,10 @@ func (s *Server) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := strings.TrimSpace(parts[0])
+	if !s.canReadConversation(r, id) {
+		s.sendError(w, "session not found", http.StatusNotFound, "")
+		return
+	}
 
 	sess, ok := s.agent.Sessions().Get(id)
 	if !ok {
@@ -1337,6 +1365,10 @@ func (s *Server) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 		s.patchSession(w, r, sess)
 		return
 	case http.MethodDelete:
+		if strings.HasPrefix(sess.ID, session.MainConversationPrefix) {
+			s.sendError(w, "cannot delete the main conversation", http.StatusConflict, "")
+			return
+		}
 		if err := appservice.NewSessions(s.agent.Sessions(), s.agent.ForgetShortTermSession).Delete(sess.ID, ""); err != nil {
 			s.sendError(w, "delete session failed", sessionStorageStatus(err), err.Error())
 			return
@@ -1639,6 +1671,18 @@ func sessionStorageStatus(err error) int {
 }
 
 func (s *Server) handleSessionSubresource(w http.ResponseWriter, r *http.Request, sess *session.Session, parts []string) {
+	if parts[0] == "delivery" && len(parts) <= 2 {
+		action := ""
+		if len(parts) == 2 {
+			action = parts[1]
+		}
+		s.handleConversationDelivery(w, r, sess.ID, action)
+		return
+	}
+	if parts[0] == "return" && len(parts) == 2 {
+		s.handleConversationReturn(w, r, sess, parts[1])
+		return
+	}
 	if len(parts) == 1 && parts[0] == "viewed" {
 		s.handleSessionViewed(w, r, sess)
 		return
@@ -2039,6 +2083,10 @@ func (s *Server) handleSoul(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if s.wsHub == nil {
 		http.Error(w, "WebSocket not available", http.StatusServiceUnavailable)
+		return
+	}
+	if !s.canReadConversation(r, r.URL.Query().Get("session")) {
+		s.sendError(w, "session not found", http.StatusNotFound, "")
 		return
 	}
 	s.wsHub.ServeHTTP(w, r)

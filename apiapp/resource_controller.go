@@ -2,9 +2,11 @@ package server
 
 import (
 	"fmt"
+	"net/http"
 
 	"github.com/yurika0211/lucky-agent/agent"
 	"github.com/yurika0211/luckyagent-api/resources"
+	"github.com/yurika0211/luckyagent-orchestrator/autonomy"
 	"github.com/yurika0211/luckyagent-tools/cron"
 )
 
@@ -38,6 +40,13 @@ func (s *Server) resourceController() *resources.Controller {
 		backend = cronHTTPRuntime{Agent: s.agent}
 	}
 	return resources.New(resources.Options{Runtime: backend, Registry: s.collabRegistry, Delegates: s.delegateManager, SendJSON: s.sendJSON, SendError: s.sendError,
+		AllowAutonomyTask: func(r *http.Request, task *autonomy.QueueTask) bool {
+			target := task.DeliverySessionID
+			if target == "" {
+				target = task.Metadata["parent_session_id"]
+			}
+			return s.canReadConversation(r, target) && s.canReadConversation(r, task.SessionID)
+		},
 		InstallDisabled: func() bool {
 			if s.agent == nil {
 				return false
