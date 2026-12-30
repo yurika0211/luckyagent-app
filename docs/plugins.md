@@ -87,3 +87,49 @@ go test -race ./channelapp/telegram ./channelapp/qqofficial
 
 The launcher repository maintains the full user guide in `docs/plugin-module.md`
 and HTTP request/response examples in `docs/API.md`.
+
+## Local Google OAuth import
+
+Use a reviewed, trusted and enabled `gmail-managed` or
+`google-calendar-managed` bundle. These are separate from the native Gmail
+and Calendar plugins. Import does not run either native plugin or contact
+Google. Never pass tokens, client secrets or file paths on the command line.
+
+| Bundle and binding scope | Source under the current user's home |
+| --- | --- |
+| `gmail-managed` | `~/.gmail-mcp/` |
+| `google-calendar-managed` | `~/.google-calendar-mcp/` |
+
+On Linux or WSL2 with `openat2`, use a canonical absolute home path owned
+by the current user and not writable by others. Use a private directory
+(`0700`) containing `token.json` and exactly one of `gcp-oauth.keys.json`,
+`credentials.json`, or `oauth-keys.json`. Files must be private, user-owned,
+regular and at most 64 KiB each. Use `0600`. The importer refuses symlinks,
+hard-linked files and ambiguous client files. Native plugin path overrides
+are ignored.
+
+Use the original Google client JSON with one `installed` or `web` object.
+The token file must have a refresh token and a space-separated scope string
+with a matching Google read grant. Only `client_id`, `client_secret`,
+`refresh_token` and `scope` reach the encrypted store. Access tokens,
+expiry data and client-supplied endpoints are discarded. Unknown or duplicate
+fields are rejected. Import does not narrow the original Google authorization,
+which can include write scopes.
+
+Review the installed digest and requested operation with `binding`. Use a
+new credential ID. Substitute the reviewed digest in both commands below.
+The Calendar flow uses `google-calendar-managed` for both plugin and scope
+and a separate ID.
+
+```sh
+lh credential binding gmail-managed
+lh credential import-google gmail-managed my-gmail --digest '<reviewed-digest>' --confirm
+lh credential bind gmail-managed my-gmail --digest '<reviewed-digest>' --scope gmail-managed --confirm
+```
+
+Import leaves the original files and existing credentials untouched. Binding
+is a separate local CLI decision. It grants no other connection access and
+does not approve a read request. To remove the local binding, use
+`lh credential unbind gmail-managed`. To disable the local managed credential,
+use `lh credential revoke my-gmail`. Neither revokes Google's upstream grant
+or disables the original plugin.

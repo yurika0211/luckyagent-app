@@ -392,7 +392,9 @@ func (s *Server) buildGateway(name string, req gatewayStartRequest) (gateway.Gat
 			ReconnectWait: mg.QQOfficial.ReconnectWait,
 			Intents:       append([]string(nil), mg.QQOfficial.Intents...),
 		})
-		h := qqofficial.NewHandler(adapter, s.agent)
+		h := qqofficial.NewHandlerWithOptions(adapter, s.agent, qqofficial.HandlerOptions{
+			FinalAnswerOnly: mg.QQOfficial.FinalAnswerOnly,
+		})
 		if homeDir != "" {
 			h.SetDataDir(filepath.Join(homeDir, "data", "qqofficial"))
 		}

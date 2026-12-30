@@ -73,6 +73,7 @@ type Server struct {
 	statsMu         sync.RWMutex
 	chatCancelMu    sync.Mutex
 	chatCancels     map[string]*chatCancellation
+	voiceSessions   sync.Map
 
 	// 限流
 	rateLimiter *rateLimiter
@@ -105,12 +106,17 @@ type Server struct {
 	// QR pairing keys live only in this process. A restart drops them.
 	pairing *pairingStore
 
+	// Persisted deliverable download link metadata (SHA-256 token hashes).
+	deliverableLinks *deliverableLinkStore
+
 	// Proactive behavior M0-M2 pipeline, store, ingress, and session ownership.
-	behaviorStore      *behavior.Store
-	behaviorCollector  *behavior.Collector
-	behaviorController *behavior.Controller
-	behaviorIngress    *behavior.Ingress
-	behaviorScopeID    string
+	conversations        *conversationService
+	behaviorStore        *behavior.Store
+	recommendationReads  recommendationReadMetrics
+	behaviorCollector    *behavior.Collector
+	behaviorController   *behavior.Controller
+	behaviorIngress      *behavior.Ingress
+	behaviorScopeID      string
 	behaviorStop         context.CancelFunc
 	behaviorLastChatUnix atomic.Int64
 	sessionOwnership     *agent.SessionOwnershipRegistry
@@ -241,8 +247,6 @@ func New(a *agent.Agent, cfg ServerConfig) *Server {
 			wsHub.SendToSession(sessionID, msg)
 		})
 	}
-	wsHandler.Start()
-	go wsHub.Run()
 
 	// v0.22.0: 多 Agent 协作
 	collabRegistry := collab.NewRegistry()
@@ -279,14 +283,28 @@ func New(a *agent.Agent, cfg ServerConfig) *Server {
 		telemetryStop:   telemetryStop,
 		pairing:         newPairingStore(),
 	}
+	wsHandler.SetCredentialContext(server.credentialContext)
+	wsHandler.Start()
+	go wsHub.Run()
 	if a != nil {
-		store, err := openPerfDiagnosticsStore(a.Config().HomeDir())
-		if err != nil {
-			logger.Warn("performance diagnostics storage unavailable", "error", err)
-		} else {
-			server.perfDiagnostics = store
+		if a.Config() != nil {
+			homeDir := a.Config().HomeDir()
+			store, err := openPerfDiagnosticsStore(homeDir)
+			if err != nil {
+				logger.Warn("performance diagnostics storage unavailable", "error", err)
+			} else {
+				server.perfDiagnostics = store
+			}
+			server.initConversations(homeDir)
+			linkStore, err := openDeliverableLinkStore(homeDir)
+			if err != nil {
+				logger.Warn("deliverable link storage unavailable", "error", err)
+			} else {
+				server.deliverableLinks = linkStore
+			}
 		}
 		server.initProactiveBehavior()
+		server.startConversationProjection()
 	}
 	return server
 }
@@ -471,23 +489,15 @@ func (s *Server) Start() error {
 		GatewayByName:        s.handleGatewayByName,
 		Root:                 s.handleRoot,
 	})
+	mux.HandleFunc("/api/v1/voice", s.handleVoice)
 	mux.HandleFunc("/api/v1/mcp/servers", s.handleMCPServers)
 	mux.HandleFunc("/api/v1/diagnostics/perf", s.handlePerfDiagnostics)
+	mux.HandleFunc(transport.MainConversationPath, s.handleMainConversation)
 	s.registerProactiveBehaviorRoutes(mux)
 	s.registerPluginManagementRoutes(mux)
+	s.registerConsoleRoutes(mux)
 
-	var handler http.Handler = mux
-
-	// 中间件链
-	handler = s.transportPolicy().Protect(handler)
-	if s.config.EnableCORS {
-		handler = s.corsMiddleware(handler)
-	}
-	if s.telemetryOn {
-		handler = telemetry.HTTPMiddleware(handler)
-	}
-	// 放在最外层，覆盖鉴权/限流/CORS 失败等所有请求路径。
-	handler = s.loggingMiddleware(handler)
+	handler := s.protectedHTTPHandler(mux)
 
 	ln, err := net.Listen("tcp", s.config.Addr)
 	if err != nil {
@@ -570,6 +580,7 @@ func (s *Server) Stop() error {
 		s.wsHub.Stop()
 	}
 	if !running || httpServer == nil {
+		s.stopConversationProjection()
 		if s.perfDiagnostics != nil {
 			if err := s.perfDiagnostics.close(); err != nil && gatewayErr == nil {
 				gatewayErr = err
@@ -577,6 +588,9 @@ func (s *Server) Stop() error {
 			s.perfDiagnostics = nil
 		}
 		if err := s.closeProactiveBehavior(); err != nil && gatewayErr == nil {
+			gatewayErr = err
+		}
+		if err := s.closeConversations(); err != nil && gatewayErr == nil {
 			gatewayErr = err
 		}
 		return gatewayErr
@@ -590,6 +604,7 @@ func (s *Server) Stop() error {
 	if err := httpServer.Shutdown(ctx); err != nil {
 		return fmt.Errorf("shutdown server: %w", err)
 	}
+	s.stopConversationProjection()
 	if s.telemetryStop != nil {
 		if err := s.telemetryStop(ctx); err != nil {
 			logger.Warn("telemetry shutdown failed", "error", err)
@@ -605,6 +620,9 @@ func (s *Server) Stop() error {
 		gatewayErr = err
 	}
 
+	if err := s.closeConversations(); err != nil && gatewayErr == nil {
+		gatewayErr = err
+	}
 	s.mu.Lock()
 	s.running = false
 	s.mu.Unlock()
@@ -712,7 +730,7 @@ func metricsPrometheusBody(s *Server) string {
 	if s == nil || s.metrics == nil {
 		return ""
 	}
-	body := s.metrics.ExportPrometheus()
+	body := s.metrics.ExportPrometheus() + s.recommendationReads.prometheus() + s.conversationMetrics()
 	if s.agent == nil {
 		return body
 	}
@@ -750,7 +768,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		s.sendError(w, "message is required", http.StatusBadRequest, "")
 		return
 	}
-	sess, ok := s.resolveChatSession(w, req.SessionID)
+	sess, ok := s.resolveChatSession(w, r, req.SessionID)
 	if !ok {
 		return
 	}
@@ -802,6 +820,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := s.registerChatCancellation(parentCtx, sessionID)
 	defer cancel()
 	runID := "http-" + rand.Text()
+	loopCfg.RunID = runID
 	sequence := 0
 	writeFrame := func(frame map[string]any) error {
 		sequence++
@@ -955,7 +974,7 @@ func (s *Server) handleChatSync(w http.ResponseWriter, r *http.Request) {
 		s.sendError(w, "message is required", http.StatusBadRequest, "")
 		return
 	}
-	sess, ok := s.resolveChatSession(w, req.SessionID)
+	sess, ok := s.resolveChatSession(w, r, req.SessionID)
 	if !ok {
 		return
 	}
@@ -1226,6 +1245,13 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			HasUnreadTasks bool       `json:"has_unread_tasks,omitempty"`
 		}
 
+		visible := sessions[:0]
+		for _, sess := range sessions {
+			if s.canReadConversation(r, sess.ID) {
+				visible = append(visible, sess)
+			}
+		}
+		sessions = visible
 		total := len(sessions)
 		start := minInt(offset, total)
 		end := minInt(start+limit, total)
@@ -1274,7 +1300,12 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		sess := s.agent.Sessions().Ensure(strings.TrimSpace(body.ID))
+		id := strings.TrimSpace(body.ID)
+		if !s.canReadConversation(r, id) {
+			s.sendError(w, "session not found", http.StatusNotFound, "")
+			return
+		}
+		sess := s.agent.Sessions().Ensure(id)
 		if sess == nil {
 			s.sendError(w, "create session failed", http.StatusInternalServerError, "")
 			return
@@ -1315,6 +1346,10 @@ func (s *Server) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := strings.TrimSpace(parts[0])
+	if !s.canReadConversation(r, id) {
+		s.sendError(w, "session not found", http.StatusNotFound, "")
+		return
+	}
 
 	sess, ok := s.agent.Sessions().Get(id)
 	if !ok {
@@ -1331,10 +1366,15 @@ func (s *Server) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 		s.patchSession(w, r, sess)
 		return
 	case http.MethodDelete:
+		if strings.HasPrefix(sess.ID, session.MainConversationPrefix) {
+			s.sendError(w, "cannot delete the main conversation", http.StatusConflict, "")
+			return
+		}
 		if err := appservice.NewSessions(s.agent.Sessions(), s.agent.ForgetShortTermSession).Delete(sess.ID, ""); err != nil {
 			s.sendError(w, "delete session failed", sessionStorageStatus(err), err.Error())
 			return
 		}
+		s.cancelDeletedVoice(sess)
 		// Delete first so failed storage operations leave live tasks alone. The
 		// tombstone stops old handles writing while cancellation reaches workers.
 		// Clear queued socket turns before cancelling the Agent; otherwise a
@@ -1387,7 +1427,7 @@ func (s *Server) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 	var rawMessages []provider.Message
 	var total int
 	var hasMore bool
-	var toolCallNames map[string]string
+	var prefix []provider.Message
 	if countsOnly {
 		total = sess.MessageCount()
 		if hasLimit {
@@ -1402,7 +1442,7 @@ func (s *Server) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 		}
 		if hasMore {
 			var cacheable bool
-			toolCallNames, cacheable = historyToolCallNamesBeforePage(r.Context(), sess, rawMessages, offset, total)
+			prefix, cacheable = s.historyPagePrefix(r.Context(), sess, rawMessages, offset, total)
 			if !cacheable {
 				w.Header().Del("ETag")
 				w.Header().Set("Cache-Control", "no-store")
@@ -1417,7 +1457,7 @@ func (s *Server) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 		}
 		total = len(rawMessages)
 	}
-	messages := s.historyMessagesWithOptions(rawMessages, includeFull, previewChars, toolCallNames)
+	messages := s.historyMessagesWithOptions(rawMessages, includeFull, previewChars, prefix)
 	if countsOnly {
 		messages = []sessionHistoryMessage{}
 	}
@@ -1532,7 +1572,11 @@ func historyETag(sess *session.Session, in historyETagInput) string {
 	tag := hex.EncodeToString(sum[:16])
 	if !in.CountsOnly {
 		// Refresh histories cached before the attachment rules changed.
-		tag = "v2-" + tag
+		if in.HasLimit {
+			tag = "v3-" + tag
+		} else {
+			tag = "v2-" + tag
+		}
 	}
 	return `"` + tag + `"`
 }
@@ -1628,6 +1672,18 @@ func sessionStorageStatus(err error) int {
 }
 
 func (s *Server) handleSessionSubresource(w http.ResponseWriter, r *http.Request, sess *session.Session, parts []string) {
+	if parts[0] == "delivery" && len(parts) <= 2 {
+		action := ""
+		if len(parts) == 2 {
+			action = parts[1]
+		}
+		s.handleConversationDelivery(w, r, sess.ID, action)
+		return
+	}
+	if parts[0] == "return" && len(parts) == 2 {
+		s.handleConversationReturn(w, r, sess, parts[1])
+		return
+	}
 	if len(parts) == 1 && parts[0] == "viewed" {
 		s.handleSessionViewed(w, r, sess)
 		return
@@ -2030,6 +2086,10 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "WebSocket not available", http.StatusServiceUnavailable)
 		return
 	}
+	if !s.canReadConversation(r, r.URL.Query().Get("session")) {
+		s.sendError(w, "session not found", http.StatusNotFound, "")
+		return
+	}
 	s.wsHub.ServeHTTP(w, r)
 }
 
@@ -2115,6 +2175,15 @@ func (s *Server) sendError(w http.ResponseWriter, msg string, code int, details 
 	transport.SendError(w, msg, code, details)
 }
 
+func (s *Server) registerConsoleRoutes(mux *http.ServeMux) {
+	s.registerTerminalRoutes(mux)
+	s.registerLogRoutes(mux)
+	s.registerUsageRoutes(mux)
+	s.registerWorkspaceRoutes(mux)
+	s.registerDeliverableRoutes(mux)
+	s.registerToolDownloadRoutes(mux)
+}
+
 func (s *Server) registerRoutes(mux *http.ServeMux, routes []routeEntry) {
 	for _, route := range routes {
 		mux.HandleFunc(route.path, route.handler)
@@ -2142,6 +2211,18 @@ func chatEventFrame(event agent.ChatEvent) map[string]any {
 		"error":       nil,
 		"created_at":  event.CreatedAt,
 		"usage":       event.Usage,
+	}
+	if (event.Type == agent.ChatEventToolCall || event.Type == agent.ChatEventToolResult) && event.ToolCallID != "" {
+		frame["tool_call_id"] = event.ToolCallID
+	}
+	if event.Type == agent.ChatEventToolResult {
+		frame["success"] = appservice.ToolResultSucceeded(event.ToolStatus, event.Result)
+		if event.ToolStatus != "" {
+			frame["status"] = event.ToolStatus
+		}
+		if event.ToolStatus == agent.ToolStatusSchemaQueued {
+			frame["display"] = appservice.ToolSchemaQueuedDisplay
+		}
 	}
 	if event.Err != nil {
 		frame["error"] = event.Err.Error()

@@ -36,6 +36,10 @@ func (s *Server) handleContext(w http.ResponseWriter, r *http.Request) {
 	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
 	var sess *session.Session
 	if sessionID != "" {
+		if !s.canReadConversation(r, sessionID) {
+			s.sendError(w, "session not found", http.StatusNotFound, "")
+			return
+		}
 		found, ok := s.agent.Sessions().Get(sessionID)
 		if !ok {
 			s.sendError(w, "session not found", http.StatusNotFound, sessionID)

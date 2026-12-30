@@ -7,17 +7,16 @@ import (
 )
 
 // An explicit session ID is never silently replaced by a sessionless turn.
-func (s *Server) validateChatSession(w http.ResponseWriter, sessionID string) bool {
-	_, ok := s.resolveChatSession(w, sessionID)
-	return ok
-}
-
-func (s *Server) resolveChatSession(w http.ResponseWriter, sessionID string) (*session.Session, bool) {
+func (s *Server) resolveChatSession(w http.ResponseWriter, r *http.Request, sessionID string) (*session.Session, bool) {
 	if s.agent == nil || s.agent.Sessions() == nil {
 		s.sendError(w, "agent runtime unavailable", http.StatusServiceUnavailable, "")
 		return nil, false
 	}
 	if sessionID != "" {
+		if !s.canReadConversation(r, sessionID) {
+			s.sendError(w, "session not found", http.StatusNotFound, "")
+			return nil, false
+		}
 		sess, ok := s.agent.Sessions().Get(sessionID)
 		if !ok {
 			s.sendError(w, "session not found", http.StatusNotFound, "")

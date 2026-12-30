@@ -203,11 +203,12 @@ func (s *Server) behaviorActivityState(now time.Time) string {
 }
 
 type proactiveReconcileOptions struct {
-	ActivityState string
-	TaskValidity  time.Duration
-	MaxTokens     int
-	MaxActiveTime time.Duration
-	WorthFn       behavior.WorthSendingFunc
+	DeliverySessionID string
+	ActivityState     string
+	TaskValidity      time.Duration
+	MaxTokens         int
+	MaxActiveTime     time.Duration
+	WorthFn           behavior.WorthSendingFunc
 }
 
 func (s *Server) syncProposalsToQueue(ctx context.Context, store *behavior.Store, scopeID string) {
@@ -226,10 +227,12 @@ func (s *Server) syncProposalsToQueue(ctx context.Context, store *behavior.Store
 				continue
 			}
 			now := time.Now().UTC()
+			target, _ := s.mainConversation(ctx, s.behaviorConversationOwner())
 			opts := proactiveReconcileOptions{
-				ActivityState: s.behaviorActivityState(now),
-				MaxActiveTime: 5 * time.Minute,
-				WorthFn:       s.productionRecommendationWorthGate(),
+				DeliverySessionID: target,
+				ActivityState:     s.behaviorActivityState(now),
+				MaxActiveTime:     5 * time.Minute,
+				WorthFn:           s.productionRecommendationWorthGate(),
 			}
 			if s.agent.Config() != nil {
 				bcfg := s.agent.Config().Get().Behavior
@@ -286,6 +289,10 @@ func reconcileProactiveTasksAndRecommendations(
 			}
 
 			var taskOpts autonomy.ProactiveTaskOptions
+			if opts.DeliverySessionID != "" {
+				taskOpts.DeliverySessionID = opts.DeliverySessionID
+				taskOpts.DeliveryScopeID = scopeID
+			}
 			if opts.MaxTokens > 0 {
 				taskOpts.MaxTokens = opts.MaxTokens
 			}
@@ -437,14 +444,14 @@ func reconcileProactiveTasksAndRecommendations(
 		if err != nil || binding.ScopeID != scopeID {
 			continue
 		}
-		if binding.State == behavior.TaskBindingCompleted {
+		if binding.State == behavior.TaskBindingCompleted || !task.Verified {
 			continue
 		}
 		// For investigate tasks, require real tool-execution evidence (completed
 		// operations + non-empty result + no error), never Token usage alone.
 		isInvestigate := strings.EqualFold(strings.TrimSpace(task.Metadata["proactive_mode"]), behavior.ActionInvestigate) ||
 			strings.HasPrefix(strings.TrimSpace(task.Description), "[MODE: investigate")
-		if isInvestigate {
+		if isInvestigate || task.DeliverySessionID != "" {
 			completedOps := 0
 			for _, op := range task.Operations {
 				if op.State == "completed" && !op.Failed {
@@ -481,11 +488,15 @@ func reconcileProactiveTasksAndRecommendations(
 			}
 		}
 
+		deliverySession := strings.TrimSpace(task.DeliverySessionID)
+		if deliverySession == "" {
+			deliverySession = strings.TrimSpace(task.SessionID)
+		}
 		if _, err := store.StageRecommendation(ctx, behavior.Recommendation{
 			RecommendationID: "rec-" + task.ID,
 			ScopeID:          scopeID,
 			TaskID:           task.ID,
-			SessionID:        strings.TrimSpace(task.SessionID),
+			SessionID:        deliverySession,
 			ResultRef:        "task:" + task.ID,
 			SafeTitle:        safeTitle,
 			SafeSummary:      safeSummary,
@@ -597,7 +608,7 @@ func (s *Server) registerProactiveBehaviorRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/behavior/grant", s.handleBehaviorIngress)
 	mux.HandleFunc("/behavior/grant/status", s.handleBehaviorIngress)
 	mux.HandleFunc("/behavior/events", s.handleBehaviorIngress)
-	mux.HandleFunc("/api/v1/proactive/recommendations", s.handleProactiveRecommendations)
+	mux.HandleFunc(recommendationListPath, s.handleProactiveRecommendations)
 	mux.HandleFunc("/api/v1/proactive/recommendations/claim", s.handleProactiveRecommendationClaim)
 	mux.HandleFunc("/api/v1/proactive/recommendations/ack", s.handleProactiveRecommendationAck)
 	mux.HandleFunc("/api/v1/proactive/recommendations/reconcile", s.handleProactiveRecommendationReconcile)
@@ -629,28 +640,69 @@ func (s *Server) handleProactiveRecommendations(w http.ResponseWriter, r *http.R
 		return
 	}
 	if s.behaviorStore == nil {
+		listObservationFor(r).set("store", "unavailable")
 		s.sendError(w, "proactive behavior store is unavailable", http.StatusServiceUnavailable, "")
 		return
 	}
+	s.serveRecommendationList(w, r, s.behaviorStore)
+}
+
+type recommendationReader interface {
+	ListRecommendations(context.Context, string, string) ([]behavior.Recommendation, error)
+	ListDeviceClaims(context.Context, string, string) ([]behavior.DeliveryClaim, error)
+}
+
+func (s *Server) serveRecommendationList(w http.ResponseWriter, r *http.Request, store recommendationReader) {
 	scopeID := s.effectiveScopeID(r.URL.Query().Get("scope_id"))
 	state := strings.TrimSpace(r.URL.Query().Get("state"))
 	deviceID := strings.TrimSpace(r.URL.Query().Get("device_id"))
-
-	recs, err := s.behaviorStore.ListRecommendations(r.Context(), scopeID, state)
+	obs := listObservationFor(r)
+	ctx := r.Context()
+	recs, err := readRecommendationStage(ctx, obs, "recommendations", func() ([]behavior.Recommendation, error) {
+		return store.ListRecommendations(ctx, scopeID, state)
+	})
 	if err != nil {
-		s.sendError(w, "list recommendations failed", http.StatusInternalServerError, err.Error())
+		s.sendListReadError(w, obs, err, "list recommendations failed")
 		return
 	}
-	claims, err := s.behaviorStore.ListDeviceClaims(r.Context(), scopeID, deviceID)
+	claims, err := readRecommendationStage(ctx, obs, "claims", func() ([]behavior.DeliveryClaim, error) {
+		return store.ListDeviceClaims(ctx, scopeID, deviceID)
+	})
 	if err != nil {
-		s.sendError(w, "list recommendation claims failed", http.StatusInternalServerError, err.Error())
+		s.sendListReadError(w, obs, err, "list recommendation claims failed")
 		return
 	}
+	visibleRecs := recs[:0]
+	for _, rec := range recs {
+		if s.canReadConversation(r, rec.SessionID) {
+			visibleRecs = append(visibleRecs, rec)
+		}
+	}
+	visibleClaims := claims[:0]
+	for _, claim := range claims {
+		if s.canUseConversationRecommendation(r, claim.RecommendationID) {
+			visibleClaims = append(visibleClaims, claim)
+		}
+	}
+	obs.set("complete", "ok")
 	s.sendJSON(w, http.StatusOK, map[string]any{
 		"scope_id":        scopeID,
-		"recommendations": recs,
-		"claims":          claims,
+		"recommendations": visibleRecs,
+		"claims":          visibleClaims,
 	})
+}
+
+func (s *Server) canUseConversationRecommendation(r *http.Request, recommendationID string) bool {
+	id, ok := strings.CutPrefix(strings.TrimSpace(recommendationID), "rec-")
+	if !ok {
+		return true
+	}
+	q := s.conversationQueue()
+	if q == nil {
+		return true
+	}
+	task, found := q.DeliveryTask(id)
+	return !found || s.canReadConversation(r, task.DeliverySessionID)
 }
 
 func (s *Server) handleProactiveRecommendationClaim(w http.ResponseWriter, r *http.Request) {
@@ -670,6 +722,10 @@ func (s *Server) handleProactiveRecommendationClaim(w http.ResponseWriter, r *ht
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.sendError(w, "invalid request body", http.StatusBadRequest, err.Error())
+		return
+	}
+	if !s.canUseConversationRecommendation(r, req.RecommendationID) {
+		s.sendError(w, "recommendation not found", http.StatusNotFound, "")
 		return
 	}
 	limit := req.DailyLimit
@@ -718,6 +774,10 @@ func (s *Server) handleProactiveRecommendationAck(w http.ResponseWriter, r *http
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.sendError(w, "invalid request body", http.StatusBadRequest, err.Error())
+		return
+	}
+	if !s.canUseConversationRecommendation(r, req.RecommendationID) {
+		s.sendError(w, "recommendation not found", http.StatusNotFound, "")
 		return
 	}
 	alreadyAcked, err := s.behaviorStore.AckDelivery(

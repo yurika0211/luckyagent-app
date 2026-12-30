@@ -9,9 +9,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/yurika0211/lucky-agent/agent"
+	"github.com/yurika0211/luckyagent-app/appservice"
 	"github.com/yurika0211/luckyagent-runtime/gateway"
 	"github.com/yurika0211/luckyagent-runtime/provider"
 	"github.com/yurika0211/luckyagent-runtime/session"
@@ -47,18 +49,28 @@ func (s *Server) historyMessages(messages []provider.Message) []sessionHistoryMe
 
 // historyMessagesWithOptions builds API history payloads. When includeFull is
 // false, each message body is capped at previewChars (runes).
-func (s *Server) historyMessagesWithOptions(messages []provider.Message, includeFull bool, previewChars int, toolCallNames map[string]string) []sessionHistoryMessage {
+func (s *Server) historyMessagesWithOptions(messages []provider.Message, includeFull bool, previewChars int, prefix []provider.Message) []sessionHistoryMessage {
 	if previewChars <= 0 {
 		previewChars = 4000
 	}
-	if toolCallNames == nil {
-		toolCallNames = make(map[string]string)
+	if len(prefix) != 0 {
+		messages = append(prefix, messages...)
 	}
+	toolCallNames := make(map[string]string)
 	result := make([]sessionHistoryMessage, 0, len(messages))
 	for _, message := range messages {
 		item := sessionHistoryMessage{
 			Message:     message,
 			Attachments: append([]gateway.Attachment(nil), message.Attachments...),
+		}
+		// Preserve opaque IDs owned by uploads and other channels. Only
+		// project a stored filename for a confirmed local deliverable.
+		for i := range item.Attachments {
+			attachment := &item.Attachments[i]
+			id := appservice.DeliverableFileID(s.artifactHome(), attachment.FilePath)
+			if id != "" && (attachment.FileURL == "" || attachment.FileURL == s.artifactURLForPath(attachment.FilePath)) {
+				attachment.FileID = id
+			}
 		}
 		switch strings.ToLower(strings.TrimSpace(message.Role)) {
 		case "user":
@@ -99,12 +111,12 @@ func (s *Server) historyMessagesWithOptions(messages []provider.Message, include
 		result = append(result, item)
 	}
 	promoteToolAttachmentsToAssistant(result)
-	return result
+	return result[len(prefix):]
 }
 
-// leadingUnmatchedToolCalls finds unnamed results whose calls may be on an
-// earlier page of the same turn.
-func leadingUnmatchedToolCalls(messages []provider.Message) map[string]struct{} {
+// Only the turn before the first visible user can depend on earlier pages.
+// Its unnamed results need call names and its answer can own earlier deliveries.
+func historyPageNeeds(messages []provider.Message) (map[string]struct{}, bool) {
 	for i, message := range messages {
 		if strings.EqualFold(strings.TrimSpace(message.Role), "user") {
 			messages = messages[:i]
@@ -112,6 +124,7 @@ func leadingUnmatchedToolCalls(messages []provider.Message) map[string]struct{} 
 		}
 	}
 	missing := make(map[string]struct{})
+	var deliveries bool
 	for i := len(messages) - 1; i >= 0; i-- {
 		message := messages[i]
 		switch strings.ToLower(strings.TrimSpace(message.Role)) {
@@ -120,23 +133,25 @@ func leadingUnmatchedToolCalls(messages []provider.Message) map[string]struct{} 
 				missing[message.ToolCallID] = struct{}{}
 			}
 		case "assistant":
+			if len(message.ToolCalls) == 0 && strings.TrimSpace(message.Content) != "" {
+				deliveries = true
+			}
 			for _, call := range message.ToolCalls {
 				delete(missing, call.ID)
 			}
 		}
 	}
-	return missing
+	return missing, deliveries
 }
 
-// historyToolCallNamesBeforePage reads metadata for missing names at the start
-// of a page. An interrupted lookup makes the projected page uncacheable.
-func historyToolCallNamesBeforePage(ctx context.Context, sess *session.Session, messages []provider.Message, offset, total int) (map[string]string, bool) {
-	missing := leadingUnmatchedToolCalls(messages)
-	if len(missing) == 0 {
-		return nil, true
-	}
-	names := make(map[string]string, len(missing))
-	for olderOffset := offset + len(messages); olderOffset < total; {
+// historyPagePrefix recovers only the calls and tool results needed to project
+// the leading turn. Reuse the normal attachment checks and promotion in order,
+// then omit the prefix from the response. Never cache an interrupted lookup.
+func (s *Server) historyPagePrefix(ctx context.Context, sess *session.Session, messages []provider.Message, offset, total int) ([]provider.Message, bool) {
+	missing, deliveries := historyPageNeeds(messages)
+	var prefix []provider.Message
+scan:
+	for olderOffset := offset + len(messages); olderOffset < total && (deliveries || len(missing) > 0); {
 		if ctx.Err() != nil {
 			return nil, false
 		}
@@ -149,35 +164,58 @@ func historyToolCallNamesBeforePage(ctx context.Context, sess *session.Session, 
 			message := older[i]
 			switch strings.ToLower(strings.TrimSpace(message.Role)) {
 			case "user":
-				return names, true
+				break scan
 			case "assistant":
+				if deliveries && len(message.ToolCalls) == 0 {
+					// A preceding answer already claimed all deliveries before it.
+					content, _ := s.attachmentsFromMediaDirectives(message.Content)
+					deliveries = strings.TrimSpace(content) == ""
+				}
 				for _, call := range message.ToolCalls {
 					if _, wanted := missing[call.ID]; wanted {
-						names[call.ID] = call.Name
+						prefix = append(prefix, provider.Message{Role: "assistant", ToolCalls: []provider.ToolCall{{ID: call.ID, Name: call.Name}}})
 						delete(missing, call.ID)
 					}
 				}
-				if len(missing) == 0 {
-					return names, true
+			case "tool":
+				if !deliveries {
+					continue
 				}
+				name := strings.ToLower(strings.TrimSpace(message.Name))
+				if name == "" && message.ToolCallID != "" {
+					missing[message.ToolCallID] = struct{}{}
+				} else if historyDeliveryType(name) == "" && len(message.Attachments) == 0 && len(message.ContentParts) == 0 {
+					continue
+				}
+				prefix = append(prefix, message)
+			}
+			if !deliveries && len(missing) == 0 {
+				break scan
 			}
 		}
 		olderOffset += len(older)
 	}
-	return names, true
+	slices.Reverse(prefix)
+	return prefix, true
+}
+
+func historyDeliveryType(name string) gateway.AttachmentType {
+	switch name {
+	case "file_send":
+		return gateway.AttachmentDocument
+	case "image", "image_generate":
+		return gateway.AttachmentImage
+	case "text_to_speech":
+		return gateway.AttachmentAudio
+	default:
+		return ""
+	}
 }
 
 func (s *Server) appendHistoryToolAttachments(attachments []gateway.Attachment, name, raw string) []gateway.Attachment {
 	name = strings.ToLower(strings.TrimSpace(name))
-	var fallbackType gateway.AttachmentType
-	switch name {
-	case "file_send":
-		fallbackType = gateway.AttachmentDocument
-	case "image", "image_generate":
-		fallbackType = gateway.AttachmentImage
-	case "text_to_speech":
-		fallbackType = gateway.AttachmentAudio
-	default:
+	fallbackType := historyDeliveryType(name)
+	if fallbackType == "" {
 		return attachments
 	}
 
@@ -388,11 +426,15 @@ func appendUniqueHistoryAttachments(attachments []gateway.Attachment, candidate 
 	return append(attachments, candidate)
 }
 
-func (s *Server) artifactRoots() []artifactRoot {
-	home := ""
+func (s *Server) artifactHome() string {
 	if s.agent != nil && s.agent.Config() != nil {
-		home = strings.TrimSpace(s.agent.Config().HomeDir())
+		return strings.TrimSpace(s.agent.Config().HomeDir())
 	}
+	return ""
+}
+
+func (s *Server) artifactRoots() []artifactRoot {
+	home := s.artifactHome()
 	if home == "" {
 		return nil
 	}
@@ -583,6 +625,7 @@ func (s *Server) attachmentForArtifact(path string, fallbackType gateway.Attachm
 	}
 	return gateway.Attachment{
 		Type:     typeValue,
+		FileID:   appservice.DeliverableFileID(s.artifactHome(), path),
 		FileURL:  fileURL,
 		FilePath: path,
 		FileName: filepath.Base(path),

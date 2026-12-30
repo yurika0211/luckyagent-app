@@ -39,3 +39,18 @@ func (h *AgentHandler) syncTurn(ctx context.Context, sess *session.Session, sess
 	response, err := h.agent.ChatWithSessionInput(ctx, sessionID, turn)
 	return response, 1, err
 }
+
+// Optional during rolling upgrades. The transport generates client.ID.
+// Chat data, run IDs and reconnect hints are not connection credentials.
+// Pass an empty ID for detached work so it cannot inherit a session grant.
+type retrievalConnectionRuntime interface {
+	WithRetrievalConnection(context.Context, string, *session.Session, *session.Session) context.Context
+}
+
+func (h *AgentHandler) bindRetrievalConnection(ctx context.Context, client *Client, owner, execution *session.Session) context.Context {
+	ctx = h.approvalContext(ctx, client)
+	if runtime, ok := h.agent.(retrievalConnectionRuntime); ok {
+		return runtime.WithRetrievalConnection(ctx, client.ID, owner, execution)
+	}
+	return ctx
+}

@@ -1,6 +1,8 @@
 package qqofficial
 
 import (
+	"github.com/yurika0211/luckyagent-app/channelapp/internal/chatbindings"
+
 	"context"
 	"encoding/json"
 	"errors"
@@ -130,6 +132,9 @@ type HandlerOptions struct {
 }
 
 type Handler struct {
+	sessionWriter   chatbindings.Writer
+	sessionCreateMu sync.Mutex
+
 	adapter  sender
 	mcpAdmin mcpclient.Admin
 	agent    Runtime
@@ -479,31 +484,17 @@ func (h *Handler) loadChatSessions() {
 }
 
 func (h *Handler) saveChatSessions() {
-	path := h.chatSessionsPath()
-	if path == "" {
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		fmt.Printf("[%s] warning: failed to create chat session dir: %v\n", h.logPrefixValue(), err)
-		return
-	}
-
-	h.mu.RLock()
-	csd := chatSessionsData{
-		ChatSessions: make(map[string]string, len(h.sessions)),
-	}
-	for k, v := range h.sessions {
-		csd.ChatSessions[k] = v
-	}
-	h.mu.RUnlock()
-
-	data, err := json.MarshalIndent(csd, "", "  ")
+	err := h.sessionWriter.Save(h.chatSessionsPath(), func() map[string]string {
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		snapshot := make(map[string]string, len(h.sessions))
+		for scope, sid := range h.sessions {
+			snapshot[scope] = sid
+		}
+		return snapshot
+	})
 	if err != nil {
-		fmt.Printf("[%s] warning: failed to marshal chat_sessions: %v\n", h.logPrefixValue(), err)
-		return
-	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		fmt.Printf("[%s] warning: failed to write chat_sessions.json: %v\n", h.logPrefixValue(), err)
+		fmt.Printf("[qqofficial] warning: failed to write chat_sessions.json: %v\n", err)
 	}
 }
 
@@ -718,6 +709,8 @@ func (h *Handler) configValue(key string) (string, bool) {
 		return valueOrUnset(cfg.MsgGateway.QQOfficial.AppID), true
 	case "msg_gateway.qqofficial.sandbox":
 		return strconv.FormatBool(cfg.MsgGateway.QQOfficial.Sandbox), true
+	case "msg_gateway.qqofficial.final_answer_only":
+		return strconv.FormatBool(cfg.MsgGateway.QQOfficial.FinalAnswerOnly), true
 	case "msg_gateway.napcat.listen_addr":
 		return valueOrUnset(cfg.MsgGateway.NapCat.ListenAddr), true
 	case "msg_gateway.napcat.path":
@@ -2606,6 +2599,9 @@ func (h *Handler) handleTurnChatEventStreamWithSender(chatCtx context.Context, m
 			}
 			switch evt.Type {
 			case turn.ChatEventThinking:
+				if h.qqofficialQuietStream() {
+					continue
+				}
 				if streamHealthy {
 					if err := stream.SetThinking(evt.Content); err != nil {
 						failStream(err)
@@ -2618,6 +2614,9 @@ func (h *Handler) handleTurnChatEventStreamWithSender(chatCtx context.Context, m
 					}
 				}
 			case turn.ChatEventToolCall:
+				if h.qqofficialQuietStream() {
+					continue
+				}
 				if streamHealthy {
 					if err := stream.SetToolCall(evt.Name, evt.Args); err != nil {
 						failStream(err)
@@ -2661,6 +2660,14 @@ func (h *Handler) handleTurnChatEventStreamWithSender(chatCtx context.Context, m
 
 func (h *Handler) napcatQuiet() bool {
 	return h != nil && h.platformName == "napcat" && !h.finalAnswerOnly
+}
+
+// qqofficialQuietStream 判断 qqofficial 渠道的流式路径是否应丢弃进度事件。
+// feishu 的 StreamSender 用 SetThinking/SetToolCall 更新同一张卡片，
+// 而 QQ 官方的 qqStreamSender 会把它们直接发成新的进度消息，所以只在
+// qqofficial 开启 FinalAnswerOnly 时跳过。
+func (h *Handler) qqofficialQuietStream() bool {
+	return h != nil && h.finalAnswerOnly && h.platformName == "qqofficial"
 }
 
 type napcatProgressFeedback interface {
@@ -2918,6 +2925,16 @@ func (h *Handler) getSessionID(chatID string) string {
 	}
 	h.mu.RUnlock()
 
+	// Only competing misses need serialization. Never hold h.mu over disk I/O.
+	h.sessionCreateMu.Lock()
+	defer h.sessionCreateMu.Unlock()
+	h.mu.RLock()
+	sid := h.sessions[chatID]
+	h.mu.RUnlock()
+	if strings.TrimSpace(sid) != "" {
+		return sid
+	}
+
 	sessions := h.sessionManager()
 	if sessions == nil {
 		return h.platform() + ":" + chatID
@@ -2925,6 +2942,10 @@ func (h *Handler) getSessionID(chatID string) string {
 	sess := sessions.New()
 
 	h.mu.Lock()
+	if bound := h.sessions[chatID]; strings.TrimSpace(bound) != "" {
+		h.mu.Unlock()
+		return bound
+	}
 	h.sessions[chatID] = sess.ID
 	h.mu.Unlock()
 	h.saveChatSessions()

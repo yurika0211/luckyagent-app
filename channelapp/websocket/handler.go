@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	transport "github.com/yurika0211/luckyagent-api"
 	"mime"
 	"net/url"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/yurika0211/lucky-agent/agent"
+	"github.com/yurika0211/luckyagent-app/appservice"
 	"github.com/yurika0211/luckyagent-runtime/config"
 	"github.com/yurika0211/luckyagent-runtime/gateway"
 	luckycollector "github.com/yurika0211/luckyagent-runtime/gateway/collector"
@@ -120,23 +122,29 @@ type clientReplayLock struct {
 
 // AgentHandler 将 WebSocket 消息桥接到 Agent Loop
 type AgentHandler struct {
-	agent         agentRuntime
-	pending       map[string]context.CancelFunc // sessionID → cancel
-	done          map[string]chan struct{}      // sessionID → handler goroutine completion
-	runners       map[string]*sessionRunner
-	cancelledWork map[string][]string
-	store         *runStore
-	eventSink     func(string, *Message)
-	lucky         *luckycollector.Lucky
-	uiTrees       map[string]map[string]uiTreeEntry
-	charts        *chartLifecycle
-	taskWaits     map[string]string
-	pendingCharts map[string]pendingChartApply
-	started       bool
-	replays       map[*Client]*clientReplayLock
-	runReplays    map[string]*clientReplayLock
-	historyMus    map[string]*sync.Mutex
-	mu            sync.Mutex
+	credentialContext func(context.Context, transport.Principal) context.Context
+	agent             agentRuntime
+	pending           map[string]context.CancelFunc // sessionID → cancel
+	done              map[string]chan struct{}      // sessionID → handler goroutine completion
+	runners           map[string]*sessionRunner
+	cancelledWork     map[string][]string
+	store             *runStore
+	eventSink         func(string, *Message)
+	lucky             *luckycollector.Lucky
+	uiTrees           map[string]map[string]uiTreeEntry
+	charts            *chartLifecycle
+	taskWaits         map[string]string
+	pendingCharts     map[string]pendingChartApply
+
+	recoveryMu      sync.Mutex
+	started         bool
+	recoveryPending bool
+	recovered       map[[2]string]bool
+
+	replays    map[*Client]*clientReplayLock
+	runReplays map[string]*clientReplayLock
+	historyMus map[string]*sync.Mutex
+	mu         sync.Mutex
 }
 
 // NewAgentHandler 创建 Agent 消息处理器
@@ -432,16 +440,35 @@ const staleRunTTL = 30 * time.Minute
 
 // Start restores queued and interrupted runs after the runtime process starts.
 func (h *AgentHandler) Start() {
-	h.mu.Lock()
-	if h.started {
-		h.mu.Unlock()
+	h.recoverRuns(false)
+}
+
+func (h *AgentHandler) recoverRuns(retryOnly bool) {
+	// Serialize retries without holding h.mu during disk I/O. A partial
+	// scan must not permanently mark startup complete or re-queue healthy
+	// runs which were already resumed or cancelled.
+	h.recoveryMu.Lock()
+	defer h.recoveryMu.Unlock()
+	if h.started || (retryOnly && !h.recoveryPending) {
 		return
 	}
-	h.started = true
-	h.mu.Unlock()
-
+	runs, err := h.store.RestoreableWithError()
+	h.recoveryPending = err != nil
+	if err != nil {
+		logger.Warn("websocket startup recovery incomplete", "error", err)
+		if h.recovered == nil {
+			h.recovered = make(map[[2]string]bool)
+		}
+	}
 	now := time.Now()
-	for _, persisted := range h.store.Restoreable() {
+	for _, persisted := range runs {
+		key := [2]string{persisted.SessionID, persisted.ID}
+		if h.recovered[key] {
+			continue
+		}
+		if h.recoveryPending {
+			h.recovered[key] = true
+		}
 		if runIsStale(persisted, now, staleRunTTL) {
 			h.expireStaleRun(persisted, now)
 			continue
@@ -472,8 +499,23 @@ func (h *AgentHandler) Start() {
 			runner = &sessionRunner{}
 			h.runners[persisted.SessionID] = runner
 		}
-		runner.queue = append(runner.queue, run)
+		// Chats accepted while a failed startup scan was being repaired
+		// already belong to the live runner.
+		known := runner.activeRuns[run.id] != nil
+		for _, queued := range runner.queue {
+			if queued != nil && queued.id == run.id {
+				known = true
+				break
+			}
+		}
+		if !known {
+			runner.queue = append(runner.queue, run)
+		}
 		h.mu.Unlock()
+	}
+	if !h.recoveryPending {
+		h.started = true
+		h.recovered = nil
 	}
 }
 
@@ -486,6 +528,7 @@ func (h *AgentHandler) ResumeSession(sessionID, runID string) bool {
 	if sessionID == "" {
 		return false
 	}
+	h.recoverRuns(true)
 	h.mu.Lock()
 	runner := h.runners[sessionID]
 	if runner == nil {
@@ -675,7 +718,7 @@ func (h *AgentHandler) handleApprovalResponse(client *Client, msg *Message) {
 		client.TrySend(errMsg)
 		return
 	}
-	resolved, err := h.agent.RespondApprovalWithInput(context.Background(), data.Provider, data.RequestID, data.Decision, data.Input)
+	resolved, err := h.agent.RespondApprovalWithInput(h.approvalContext(context.Background(), client), data.Provider, data.RequestID, data.Decision, data.Input)
 	if err != nil {
 		errMsg, _ := NewMessage(TypeError, client.SessionID, ErrorData{Code: "APPROVAL_FAILED", Message: "resolve approval failed: " + err.Error()})
 		client.TrySend(errMsg)
@@ -777,21 +820,13 @@ func (h *AgentHandler) handleCancel(client *Client, msg *Message) {
 			return
 		}
 	}
-	sessionID := strings.TrimSpace(data.SessionID)
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(msg.SessionID)
-	}
-	if sessionID == "" && client != nil {
-		sessionID = client.SessionID
-	}
-	if sessionID == "" {
-		errMsg, _ := NewMessage(TypeError, "", ErrorData{
-			Code:    "INVALID_DATA",
-			Message: "cancel requires a session id",
-		})
-		if client != nil {
-			client.TrySend(errMsg)
-		}
+	// A frame may omit its session ID for compatibility. Neither the frame
+	// nor its payload may redirect a cancellation to a different connection.
+	sessionID := client.SessionID
+	frameID, payloadID := strings.TrimSpace(msg.SessionID), strings.TrimSpace(data.SessionID)
+	if sessionID == "" || (frameID != "" && frameID != sessionID) || (payloadID != "" && payloadID != sessionID) {
+		errMsg, _ := NewMessage(TypeError, sessionID, ErrorData{Code: "INVALID_DATA", Message: "cancel requires the connected session"})
+		client.TrySend(errMsg)
 		return
 	}
 	// A run id targets that run only. Frames without one keep the session-wide
@@ -1572,6 +1607,7 @@ func (h *AgentHandler) syncChatRunConcurrent(ctx context.Context, client *Client
 		h.sendSessionHistoryError(client, runID, parentID, err)
 		return err
 	}
+	ctx = h.bindRetrievalConnection(ctx, client, sess, execSess)
 	turn := agent.MultimodalUserTurnInput(data.Message, data.Attachments)
 	result, iterations, err := h.syncTurn(ctx, execSess, sessionID, turn, data)
 	if err != nil {
@@ -1679,12 +1715,15 @@ func (h *AgentHandler) streamChatRunConcurrent(ctx context.Context, client *Clie
 		h.sendSessionHistoryError(client, runID, parentID, err)
 		return err
 	}
+	ctx = h.bindRetrievalConnection(ctx, client, sess, execSess)
 	turn := agent.MultimodalUserTurnInput(data.Message, data.Attachments)
 	var streamCh <-chan agent.ChatEvent
+	cfg := h.chatLoopConfig(data)
+	cfg.RunID = runID
 	if runtime, ok := h.agent.(boundStreamRuntime); ok && execSess != nil {
-		streamCh, err = runtime.ChatWithSessionStreamForSession(ctx, execSess, turn, h.chatLoopConfig(data))
+		streamCh, err = runtime.ChatWithSessionStreamForSession(ctx, execSess, turn, cfg)
 	} else if runtime, ok := h.agent.(loopConfigRuntime); ok {
-		streamCh, err = runtime.ChatWithSessionStreamInputWithLoopConfig(ctx, sessionID, turn, h.chatLoopConfig(data))
+		streamCh, err = runtime.ChatWithSessionStreamInputWithLoopConfig(ctx, sessionID, turn, cfg)
 	} else {
 		streamCh, err = h.agent.ChatWithSessionStreamInput(ctx, sessionID, turn)
 	}
@@ -1857,7 +1896,13 @@ func (h *AgentHandler) streamChatRunConcurrent(ctx context.Context, client *Clie
 			}
 			msg, _ := NewMessage(TypeApproval, client.SessionID, data)
 			msg.ParentID = parentID
-			h.emit(client, client.SessionID, runID, msg)
+			// Never persist or fan out a credential prompt to other clients in a room.
+			// Authenticated reconnects can retrieve a scoped view via HTTP.
+			if data.Kind == "credential" || data.Action == "credential_action" || data.Tool == "credential_find" || strings.Contains(data.Tool, "credential_") {
+				client.TrySend(msg)
+			} else {
+				h.emit(client, client.SessionID, runID, msg)
+			}
 
 		case agent.ChatEventToolCall:
 			if currentRound == 0 {
@@ -1866,6 +1911,7 @@ func (h *AgentHandler) streamChatRunConcurrent(ctx context.Context, client *Clie
 			toolSeq++
 			groupID := fmt.Sprintf("round-%d", currentRound)
 			step := toolStepState{
+				ToolCallID: evt.ToolCallID,
 				Name:       evt.Name,
 				GroupID:    groupID,
 				StepID:     fmt.Sprintf("%s-tool-%d", groupID, toolSeq),
@@ -1875,16 +1921,19 @@ func (h *AgentHandler) streamChatRunConcurrent(ctx context.Context, client *Clie
 			if progressSummaryEnabled {
 				roundObservations = append(roundObservations, fmt.Sprintf("Tool call: %s", formatToolCallDisplay(evt.Name, evt.Args)))
 			}
-			msg, _ := NewMessage(TypeToolCall, client.SessionID, ToolCallData{
-				Name:       evt.Name,
-				Params:     parseToolParams(evt.Args),
-				Args:       evt.Args,
-				Display:    formatToolCallDisplay(evt.Name, evt.Args),
-				Phase:      "start",
-				Round:      currentRound,
-				GroupID:    step.GroupID,
-				StepID:     step.StepID,
-				Visibility: step.Visibility,
+			msg, _ := NewMessage(TypeToolCall, client.SessionID, toolCallEventData{
+				ToolCallID: evt.ToolCallID,
+				ToolCallData: ToolCallData{
+					Name:       evt.Name,
+					Params:     parseToolParams(evt.Args),
+					Args:       evt.Args,
+					Display:    formatToolCallDisplay(evt.Name, evt.Args),
+					Phase:      "start",
+					Round:      currentRound,
+					GroupID:    step.GroupID,
+					StepID:     step.StepID,
+					Visibility: step.Visibility,
+				},
 			})
 			msg.ParentID = parentID
 			h.emit(client, client.SessionID, runID, msg)
@@ -1893,27 +1942,41 @@ func (h *AgentHandler) streamChatRunConcurrent(ctx context.Context, client *Clie
 			if currentRound == 0 {
 				currentRound = 1
 			}
-			step := matchPendingToolStep(&pendingSteps, evt.Name, currentRound)
-			attachments := h.attachmentsFromToolResult(evt.Name, evt.Result)
-			turnAttachments = appendUniqueAttachments(turnAttachments, attachments...)
+			step := matchPendingToolStep(&pendingSteps, evt.Name, evt.ToolCallID, currentRound)
+			output := evt.Result
+			var attachments []gateway.Attachment
+			var display string
+			if evt.ToolStatus == agent.ToolStatusSchemaQueued {
+				// No tool ran. Do not derive an artifact or a failure summary.
+				display = appservice.ToolSchemaQueuedDisplay
+				output = display
+			} else {
+				display = formatToolResultDisplay(evt.Name, evt.Result)
+				attachments = h.attachmentsFromToolResult(evt.Name, evt.Result)
+				turnAttachments = appendUniqueAttachments(turnAttachments, attachments...)
+			}
 			if progressSummaryEnabled {
-				result := strings.TrimSpace(evt.Result)
+				result := strings.TrimSpace(output)
 				if len(result) > 600 {
 					result = result[:600] + "..."
 				}
 				roundObservations = append(roundObservations, fmt.Sprintf("Tool result (%s): %s", evt.Name, result))
 			}
-			msg, _ := NewMessage(TypeToolResult, client.SessionID, ToolResultData{
-				Name:        evt.Name,
-				Success:     !looksLikeToolError(evt.Result),
-				Output:      evt.Result,
-				Display:     formatToolResultDisplay(evt.Name, evt.Result),
-				Round:       currentRound,
-				GroupID:     step.GroupID,
-				StepID:      step.StepID,
-				Visibility:  step.Visibility,
-				Attachments: attachments,
-				DurationMS:  evt.Duration.Milliseconds(),
+			msg, _ := NewMessage(TypeToolResult, client.SessionID, toolResultEventData{
+				ToolCallID: evt.ToolCallID,
+				Status:     evt.ToolStatus,
+				ToolResultData: ToolResultData{
+					Name:        evt.Name,
+					Success:     appservice.ToolResultSucceeded(evt.ToolStatus, evt.Result),
+					Output:      evt.Result,
+					Display:     display,
+					Round:       currentRound,
+					GroupID:     step.GroupID,
+					StepID:      step.StepID,
+					Visibility:  step.Visibility,
+					Attachments: attachments,
+					DurationMS:  evt.Duration.Milliseconds(),
+				},
 			})
 			msg.ParentID = parentID
 			h.emit(client, client.SessionID, runID, msg)
@@ -2179,6 +2242,7 @@ func (h *AgentHandler) attachmentForLocalPath(path string, fallbackType gateway.
 		attachmentType := attachmentTypeForMIME(mimeType, fallbackType)
 		return gateway.Attachment{
 			Type:     attachmentType,
+			FileID:   appservice.DeliverableFileID(home, absPath),
 			FileURL:  "/api/v1/artifacts?path=" + url.QueryEscape(root.prefix+"/"+filepath.ToSlash(rel)),
 			FilePath: absPath,
 			FileName: filepath.Base(absPath),
@@ -2401,17 +2465,21 @@ func (h *AgentHandler) cancelRun(client *Client, sessionID, runID, parentID stri
 func (h *AgentHandler) cancelSession(sessionID string) []*queuedRun {
 	h.mu.Lock()
 	runner := h.runners[sessionID]
+	// pending and runner.cancel are aliases of the primary run, which
+	// may itself be a child after a prior primary finished.
+	exists := h.sessionExists(sessionID)
+	primaryChild := exists && runner != nil && runner.active != nil && runner.active.child
 	var cancels []context.CancelFunc
 	var queued []*queuedRun
 	var cancelled []*queuedRun
 	if runner != nil {
 		ensureRunnerMaps(runner)
-		runner.cancelled = true
-		if runner.active != nil {
+		runner.cancelled = !primaryChild
+		if runner.active != nil && !primaryChild {
 			cancelled = append(cancelled, runner.active)
 		}
 		for id, active := range runner.activeRuns {
-			if active != nil && active.child {
+			if exists && active != nil && active.child {
 				continue
 			}
 			if active != runner.active {
@@ -2422,22 +2490,37 @@ func (h *AgentHandler) cancelSession(sessionID string) []*queuedRun {
 				cancels = append(cancels, cancel)
 			}
 		}
-		if runner.cancel != nil {
+		if runner.cancel != nil && !primaryChild {
 			cancels = append(cancels, runner.cancel)
 		}
 		if runner.planCancel != nil {
 			cancels = append(cancels, runner.planCancel)
 			runner.planCancel = nil
 		}
-		queued = append(queued, runner.queue...)
-		runner.queue = nil
+		kept := runner.queue[:0]
+		for _, run := range runner.queue {
+			if exists && run != nil && run.child {
+				// A result handoff waits for the main run to finish. The
+				// cancelled foreground planner cannot release it afterwards.
+				run.planned = true
+				run.parallel = false
+				run.planning = false
+				kept = append(kept, run)
+			} else if run != nil {
+				queued = append(queued, run)
+			}
+		}
+		clear(runner.queue[len(kept):])
+		runner.queue = kept
 	}
-	if cancel := h.pending[sessionID]; cancel != nil {
+	if cancel := h.pending[sessionID]; cancel != nil && !primaryChild {
 		cancels = append(cancels, cancel)
 	}
-	delete(h.pending, sessionID)
+	if !primaryChild {
+		delete(h.pending, sessionID)
+	}
 	h.clearTaskWaitsLocked(sessionID)
-	if !h.sessionExists(sessionID) {
+	if !exists {
 		delete(h.cancelledWork, sessionID)
 		delete(h.historyMus, sessionID)
 		if !runnerHasActive(runner) {
@@ -2792,40 +2875,46 @@ func formatToolResultDisplay(name, result string) string {
 	return fmt.Sprintf("%s: %s", name, trimmed)
 }
 
-func looksLikeToolError(result string) bool {
-	result = strings.TrimSpace(strings.ToLower(result))
-	return strings.HasPrefix(result, "error:")
+// Keep the public transport aliases source-compatible. New fields are
+// optional so clients can replay older frames without inventing call IDs.
+type toolCallEventData struct {
+	ToolCallData
+	ToolCallID string `json:"tool_call_id,omitempty"`
+}
+
+type toolResultEventData struct {
+	ToolResultData
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	Status     string `json:"status,omitempty"`
 }
 
 type toolStepState struct {
 	Name       string
+	ToolCallID string
 	GroupID    string
 	StepID     string
 	Visibility string
 }
 
-func matchPendingToolStep(pending *[]toolStepState, name string, round int) toolStepState {
-	if pending == nil || len(*pending) == 0 {
-		groupID := fmt.Sprintf("round-%d", max(round, 1))
-		return toolStepState{
-			Name:       name,
-			GroupID:    groupID,
-			StepID:     fmt.Sprintf("%s-tool-unknown", groupID),
-			Visibility: "visible",
+func matchPendingToolStep(pending *[]toolStepState, name, callID string, round int) toolStepState {
+	// pending belongs to this run only. Never consume a different step to
+	// resolve an unmatched event (for example a separate memory trace).
+	if pending != nil {
+		steps := *pending
+		for i, step := range steps {
+			if step.Name == name && step.ToolCallID == callID {
+				*pending = append(steps[:i], steps[i+1:]...)
+				return step
+			}
 		}
 	}
-
-	steps := *pending
-	idx := 0
-	for i, step := range steps {
-		if step.Name == name {
-			idx = i
-			break
-		}
+	groupID := fmt.Sprintf("round-%d", max(round, 1))
+	return toolStepState{
+		Name:       name,
+		GroupID:    groupID,
+		StepID:     groupID + "-tool-unknown",
+		Visibility: "visible",
 	}
-	matched := steps[idx]
-	*pending = append(steps[:idx], steps[idx+1:]...)
-	return matched
 }
 
 func (h *AgentHandler) toolVisibility(name string) string {
@@ -2868,4 +2957,15 @@ func classifyToolVisibility(reg *tool.Registry, name string) string {
 	default:
 		return "visible"
 	}
+}
+
+// SetCredentialContext is called once before the websocket hub starts.
+func (h *AgentHandler) SetCredentialContext(bind func(context.Context, transport.Principal) context.Context) {
+	h.credentialContext = bind
+}
+func (h *AgentHandler) approvalContext(ctx context.Context, c *Client) context.Context {
+	if c == nil || h.credentialContext == nil {
+		return ctx
+	}
+	return h.credentialContext(ctx, c.Principal())
 }

@@ -388,6 +388,39 @@ func TestHandlerFinalAnswerOnlyStreamsWhenGatewaySupportsIt(t *testing.T) {
 	}
 }
 
+func TestHandlerQQOfficialFinalAnswerOnlySuppressesStreamProgress(t *testing.T) {
+	stream := &qqHandlerTestStream{}
+	sender := &qqHandlerTestStreamGateway{
+		qqHandlerTestSender: &qqHandlerTestSender{},
+		stream:              stream,
+	}
+	handler := NewHandlerWithOptions(sender, nil, HandlerOptions{
+		FinalAnswerOnly: true,
+	})
+	events := make(chan agent.ChatEvent, 5)
+	events <- agent.ChatEvent{Type: agent.ChatEventThinking, Content: "Thinking... (round 1)"}
+	events <- agent.ChatEvent{Type: agent.ChatEventToolCall, Name: "web_search", Args: `{"query":"test"}`}
+	events <- agent.ChatEvent{Type: agent.ChatEventContent, Content: "中间内容"}
+	events <- agent.ChatEvent{Type: agent.ChatEventDone, Content: "最终答案"}
+	close(events)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	msg := &gateway.Message{ID: "msg-1", Chat: gateway.Chat{ID: "c2c:123", Type: gateway.ChatPrivate}}
+	if err := handler.handleChatEventStream(ctx, msg, events); err != nil {
+		t.Fatalf("handleChatEventStream() error = %v", err)
+	}
+	if stream.thinking != "" || stream.toolName != "" {
+		t.Fatalf("qqofficial final_answer_only should not emit stream progress: thinking=%q tool=%q", stream.thinking, stream.toolName)
+	}
+	if stream.result != "最终答案" || !stream.finished {
+		t.Fatalf("unexpected stream state: %#v", stream)
+	}
+	if messages := sender.Messages(); len(messages) != 0 {
+		t.Fatalf("streaming gateway should not send a duplicate text response: %#v", messages)
+	}
+}
+
 func TestHandlerForwardsLongAssistantText(t *testing.T) {
 	sender := &qqHandlerTestSender{}
 	handler := NewHandlerWithOptions(sender, nil, HandlerOptions{
