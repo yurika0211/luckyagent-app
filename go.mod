@@ -12,10 +12,10 @@ require (
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.11.1
-	github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261229151057-5885ffbe2e7b
-	github.com/yurika0211/luckyagent-orchestrator v0.1.5-0.20261229113918-188e627d960b
-	github.com/yurika0211/luckyagent-plugins v0.1.1-0.20261229124203-d54fc65cb151
-	github.com/yurika0211/luckyagent-runtime v0.3.17-0.20261229124246-e31522512370
+	github.com/yurika0211/lucky-agent/agent v0.3.13-0.20261230075905-bf924cd2bb71
+	github.com/yurika0211/luckyagent-orchestrator v0.1.5
+	github.com/yurika0211/luckyagent-plugins v0.1.1
+	github.com/yurika0211/luckyagent-runtime v0.3.17
 	golang.org/x/sys v0.42.0
 	golang.org/x/term v0.41.0
 	google.golang.org/grpc v1.80.0
@@ -30,7 +30,7 @@ require (
 	github.com/larksuite/oapi-sdk-go/v3 v3.11.0 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/yuin/goldmark v1.3.5 // indirect
-	github.com/yurika0211/aestus v0.1.2-0.20261227152906-e397dd54cf06 // indirect
+	github.com/yurika0211/aestus v0.1.2 // indirect
 	go.opentelemetry.io/otel v1.43.0 // indirect
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.43.0 // indirect
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc v1.43.0 // indirect
@@ -75,9 +75,9 @@ require (
 	github.com/twitchyliquid64/golang-asm v0.15.1 // indirect
 	github.com/ugorji/go/codec v1.3.1 // indirect
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
-	github.com/yurika0211/luckyagent-api v0.2.9-0.20261229104158-ab4449e9039d
-	github.com/yurika0211/luckyagent-gateway v0.2.5-0.20261227164113-0cf4b3a0820d
-	github.com/yurika0211/luckyagent-tools v0.2.14-0.20261229122509-9cd29c76b7ab
+	github.com/yurika0211/luckyagent-api v0.2.9
+	github.com/yurika0211/luckyagent-gateway v0.2.5
+	github.com/yurika0211/luckyagent-tools v0.2.14
 	go.mongodb.org/mongo-driver/v2 v2.5.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/otel/metric v1.43.0 // indirect
