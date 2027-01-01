@@ -1671,7 +1671,10 @@ func (h *AgentHandler) syncChatRunConcurrent(ctx context.Context, client *Client
 	endMsg.ParentID = parentID
 	h.emit(client, client.SessionID, runID, endMsg)
 
-	h.emit(client, client.SessionID, runID, terminalStatus(client.SessionID, parentID, runID, "completed"))
+	// Queued runs publish their terminal status after the state is persisted.
+	if runID == "" {
+		h.emit(client, client.SessionID, runID, terminalStatus(client.SessionID, parentID, runID, "completed"))
+	}
 	return nil
 }
 
@@ -2067,7 +2070,10 @@ func (h *AgentHandler) streamChatRunConcurrent(ctx context.Context, client *Clie
 			})
 			endMsg.ParentID = parentID
 			h.emit(client, client.SessionID, runID, endMsg)
-			h.emit(client, client.SessionID, runID, terminalStatus(client.SessionID, parentID, runID, "completed"))
+			// Queued runs publish their terminal status after the state is persisted.
+			if runID == "" {
+				h.emit(client, client.SessionID, runID, terminalStatus(client.SessionID, parentID, runID, "completed"))
+			}
 			return nil
 
 		case agent.ChatEventError:

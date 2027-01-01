@@ -115,6 +115,21 @@ func TestFinishedRunEmitsTerminalStatusAndLeavesActivity(t *testing.T) {
 		t.Fatal("run did not finish")
 	}
 
+	completed := 0
+	for _, event := range h.store.Replay(client.SessionID, "") {
+		if event.RunID == "request" && event.Type == TypeStatus {
+			var status StatusData
+			if err := event.ParseData(&status); err != nil {
+				t.Fatal(err)
+			}
+			if status.State == "completed" {
+				completed++
+			}
+		}
+	}
+	if completed != 1 {
+		t.Fatalf("persisted %d completed statuses for one run", completed)
+	}
 	var terminal StatusData
 	for len(client.Send) > 0 {
 		msg := <-client.Send
